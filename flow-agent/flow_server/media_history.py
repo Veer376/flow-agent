@@ -267,31 +267,23 @@ def find_uploaded_file(path: str | os.PathLike, project_id: str | None = None) -
     return record
 
 
-def _response_status(result) -> tuple[int, object, bool]:
-    raw_status = result.get("status", 0) if isinstance(result, dict) else 0
-    try:
-        status = int(raw_status or 0)
-    except (TypeError, ValueError):
-        status = 0
-    data = result.get("data", result) if isinstance(result, dict) else None
-    has_error = isinstance(data, dict) and bool(data.get("error"))
-    return status, data, has_error
+# Flow web RPC that returns a media item (with signed URLs) by id. The REST
+# GET /v1/media/{id} now answers 400 for every id, so it cannot tell a live
+# media id from a deleted one.
+MEDIA_LOOKUP_RPC = "as29s"
+_RPC_NOT_FOUND = "RPC_FAILED: [5]"  # gRPC NOT_FOUND from batchexecute
 
 
 async def revalidate_media_id(media_id: str, bridge) -> bool:
-    endpoint = f"/v1/media/{media_id}"
-    result = await bridge.api_request(endpoint, {}, captcha_action="", method="GET")
-    status, data, has_error = _response_status(result)
-    if status == 200 and not has_error:
+    result = await bridge.flow_rpc(MEDIA_LOOKUP_RPC, [media_id])
+    if isinstance(result, dict) and result.get("data") is not None:
         return True
-    error_text = json.dumps(data.get("error", {})).lower() if has_error else ""
-    if status in {400, 404, 410} or any(
-        marker in error_text for marker in ("not found", "does not exist", "invalid media")
-    ):
+    error = str(result.get("error") or "") if isinstance(result, dict) else ""
+    if error.startswith(_RPC_NOT_FOUND):
         return False
     raise RuntimeError(
-        f"Could not revalidate media ID {media_id}: Flow returned HTTP "
-        f"{status or 'unknown'}. Retry when Google Flow is available."
+        f"Could not revalidate media ID {media_id}: {error or 'no response'}. "
+        "Retry when Google Flow is available."
     )
 
 
@@ -375,6 +367,17 @@ async def resolve_media_reference(
             f"but {expected_type} is required."
         )
     if media_id:
+        # A local history record backed by actual downloaded/uploaded bytes is
+        # durable evidence that Flow issued this media ID.  Revalidating it via
+        # the legacy `get_media` endpoint can now fail with 401/503 even while
+        # the modern Flow product and generation APIs are healthy.  Trust recent
+        # media IDs (24h) from our own upload/generation history and let the
+        # generation call itself reject a genuinely expired reference.
+        source = str(record.get("source") or "")
+        timestamp = int(record.get("timestamp") or 0)
+        if source in {"upload", "uploaded_media_cache", "generated"} and timestamp > 0:
+            if int(time.time()) - timestamp <= 24 * 60 * 60:
+                return str(media_id)
         try:
             valid = await revalidate_media_id(str(media_id), bridge)
         except Exception as exc:

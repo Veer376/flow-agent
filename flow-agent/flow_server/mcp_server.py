@@ -10,6 +10,7 @@ import shutil
 import uuid
 from urllib.parse import urlparse, unquote
 
+from flow_server.local_client import open_url
 from flow_server.media_types import extension_for_media, extension_for_mime, sniff_media_type
 from flow_server.media_history import record_local_media
 from flow_engine.config import OUTPUT_DIR
@@ -43,15 +44,22 @@ _load_env_files()
 _API_HOST = os.environ.get("OPENAI_API_HOST", "127.0.0.1")
 _API_PORT = os.environ.get("OPENAI_API_PORT", "8001")
 FLOW_API_URL = os.environ.get("FLOW_API_URL", f"http://{_API_HOST}:{_API_PORT}")
-DEFAULT_IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "gem_pix_2").lower()
+DEFAULT_IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "beluga").lower()
 _MODEL_ALIASES = {
     "lite": "harbor_seal",
     "harbor_seal": "harbor_seal",
     "standard": "narwhal",
     "narwhal": "narwhal",
-    "pro": "gem_pix_2",
-    "nano_banana_2": "gem_pix_2",
+    "nano_banana_2": "narwhal",
     "gem_pix_2": "gem_pix_2",
+    "nano_banana_pro": "gem_pix_2",
+    "pro": "beluga",
+    "beluga": "beluga",
+    "nano_banana_3": "beluga",
+    "nb3": "beluga",
+    "beluga_low": "beluga_low",
+    "beluga_medium": "beluga_medium",
+    "beluga_high": "beluga_high",
 }
 
 def _normalise_model(model):
@@ -66,7 +74,7 @@ def _request_json(path, payload=None, method=None, timeout=30):
         headers={"Content-Type": "application/json"} if data is not None else {},
         method=method or ("POST" if data is not None else "GET"),
     )
-    with urllib.request.urlopen(req, timeout=timeout) as response:
+    with open_url(req, timeout=timeout) as response:
         body = response.read()
         return json.loads(body.decode("utf-8")) if body else {}
 
@@ -89,7 +97,7 @@ def _extension_for_mime(mime):
 def ensure_backend_running():
     try:
         req = urllib.request.Request(f"{FLOW_API_URL}/health")
-        with urllib.request.urlopen(req, timeout=2) as resp:
+        with open_url(req, timeout=2) as resp:
             if resp.status == 200:
                 return True
     except Exception:
@@ -106,7 +114,7 @@ def ensure_backend_running():
         for _ in range(15):
             time.sleep(1)
             try:
-                with urllib.request.urlopen(f"{FLOW_API_URL}/health", timeout=1) as resp:
+                with open_url(f"{FLOW_API_URL}/health", timeout=1) as resp:
                     if resp.status == 200:
                         log_debug("Backend server auto-started successfully!")
                         return True
@@ -130,7 +138,7 @@ def _download_bytes(url, timeout=60, attempts=3):
     for attempt in range(1, attempts + 1):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with opener.open(req, timeout=timeout) as resp:
+            with open_url(req, timeout=timeout, opener=opener) as resp:
                 if getattr(resp, "status", 200) == 200:
                     body = resp.read()
                     if body:
@@ -161,7 +169,7 @@ def handle_initialize(request_id, params=None):
             },
             "serverInfo": {
                 "name": "flow",
-                "version": "2.0.4"
+                "version": "2.0.6"
             }
         }
     }
@@ -237,8 +245,8 @@ def handle_tools_list(request_id):
                     },
                     "model": {
                         "type": "string",
-                        "description": "Image model to use (harbor_seal/lite, narwhal/standard, gem_pix_2/pro)",
-                        "default": "gem_pix_2"
+                        "description": "Image model to use (beluga/nano_banana_3/pro = Nano Banana 3, beluga_low|medium|high, narwhal/standard, harbor_seal/lite, gem_pix_2)",
+                        "default": "beluga"
                     },
                     "seed": {
                         "type": "integer",
@@ -295,7 +303,7 @@ def handle_tools_list(request_id):
                     },
                     "video_model": {
                         "type": "string",
-                        "description": "Override the Flow videoModelKey (defaults to abra_t2v_<duration>s)"
+                        "description": "Override the Flow videoModelKey (defaults to Omni 1.2 Flash, macaron_cookie_<kind>_<duration>s)"
                     }
                 },
                 "required": ["prompt"]
@@ -466,7 +474,7 @@ def call_get_flow_credits():
     try:
         url = f"{FLOW_API_URL}/v1/credits"
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=10) as response:
+        with open_url(req, timeout=10) as response:
             if response.status == 200:
                 data = json.loads(response.read().decode("utf-8"))
                 # New fan-out format: total across all connected browsers.
@@ -591,7 +599,7 @@ def call_generate_flow_image(prompt, size="1280x720", count=1, ref_image_path=No
             headers={"Content-Type": "application/json"},
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=300) as response:
+        with open_url(req, timeout=300) as response:
             if response.status != 200:
                 return f"Error generating image ({response.status})", []
             res_data = json.loads(response.read().decode("utf-8"))
@@ -675,7 +683,7 @@ def call_generate_flow_video(prompt, aspect="landscape", start_image_path=None, 
             headers={"Content-Type": "application/json"},
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=600) as response:
+        with open_url(req, timeout=600) as response:
             if response.status != 200:
                 return f"Error generating video ({response.status})"
             res_data = json.loads(response.read().decode("utf-8"))
@@ -919,7 +927,7 @@ def _post_video_json(payload, timeout=900):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with open_url(req, timeout=timeout) as response:
             if response.status != 200:
                 return None, f"HTTP {response.status}"
             return json.loads(response.read().decode("utf-8")).get("data", []), None

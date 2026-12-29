@@ -2,7 +2,7 @@
 
 import logging
 
-from ..config import ENDPOINTS
+from ..config import ENDPOINTS, video_model_key
 from .common import build_client_context, build_generation_context, resolve_seed
 
 log = logging.getLogger("flow_engine.generators.v2v")
@@ -25,7 +25,7 @@ async def edit_video(bridge, prompt: str, aspect: str, project_id: str,
     req_item = {
         "aspectRatio": aspect,
         "textInput": {"structuredPrompt": {"parts": [{"text": prompt}]}},
-        "videoModelKey": "abra_edit",
+        "videoModelKey": video_model_key("edit", 0),
         "seed": resolve_seed(seed),
         "metadata": {},
         "videoInput": {
@@ -43,7 +43,7 @@ async def edit_video(bridge, prompt: str, aspect: str, project_id: str,
         "requests": [req_item],
     }
 
-    log.info(' Editing: "%s" [abra_edit] media=%s', prompt[:50], video_media_id[:12])
+    log.info(' Editing: "%s" [omni edit] media=%s', prompt[:50], video_media_id[:12])
     result = await bridge.api_request(ENDPOINTS["generate_edit"], body)
 
     status = result.get("status", 0)

@@ -108,8 +108,8 @@ def main():
     parser.add_argument("--ref", "-r", nargs="+", metavar="IMAGE",
                         help="Reference image(s): file path or media_id")
     parser.add_argument("--project-id", "-p", default=DEFAULT_PROJECT)
-    parser.add_argument("--model", "-m", default="gem_pix_2",
-                        help="Image model to use (harbor_seal/lite, narwhal/standard, gem_pix_2/pro)")
+    parser.add_argument("--model", "-m", default="beluga",
+                        help="Image model to use (beluga/nano_banana_3/pro = Nano Banana 3, beluga_low|medium|high, narwhal/standard, harbor_seal/lite, gem_pix_2)")
     args = parser.parse_args()
     args.output_explicit = args.output is not None
     args.output = os.path.abspath(os.path.expanduser(args.output or os.path.join(OUTPUT_DIR, "image.png")))

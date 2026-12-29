@@ -195,15 +195,18 @@ def test_stale_media_id_is_invalidated_and_uploaded_once(monkeypatch, tmp_path):
             self.validation_calls = 0
             self.upload_calls = 0
 
-        async def api_request(self, endpoint, body, **kwargs):
-            if endpoint.startswith("/v1/media/"):
+        async def flow_rpc(self, rpcid, args, **kwargs):
+            if rpcid == "as29s":
                 self.validation_calls += 1
-                if endpoint.endswith("/stale-id"):
-                    return {"status": 404, "data": {"error": {"message": "not found"}}}
-                return {"status": 200, "data": {}}
-            if endpoint == "/v1/flow/uploadImage":
+                if args[0] == "stale-id":
+                    return {"status": 200, "error": "RPC_FAILED: [5]"}
+                return {"status": 200, "data": [args[0]]}
+            if rpcid == "maseQ":
                 self.upload_calls += 1
-                return {"status": 200, "data": {"mediaId": "fresh-id"}}
+                return {"status": 200, "data": [["fresh-id", "project-a"]]}
+            raise AssertionError(f"unexpected rpc {rpcid}")
+
+        async def api_request(self, endpoint, body, **kwargs):
             raise AssertionError(f"unexpected endpoint {endpoint}")
 
     bridge = Bridge()
@@ -226,12 +229,15 @@ def test_upload_is_reused_as_image_to_video_reference_without_duplicates(monkeyp
             self.upload_calls = 0
             self.i2v_calls = 0
 
-        async def api_request(self, endpoint, body, **kwargs):
-            if endpoint == "/v1/flow/uploadImage":
+        async def flow_rpc(self, rpcid, args, **kwargs):
+            if rpcid == "maseQ":
                 self.upload_calls += 1
-                return {"status": 200, "data": {"mediaId": "start-media-id"}}
-            if endpoint == "/v1/media/start-media-id":
-                return {"status": 200, "data": {}}
+                return {"status": 200, "data": [["start-media-id", "project-a"]]}
+            if rpcid == "as29s" and args[0] == "start-media-id":
+                return {"status": 200, "data": [args[0]]}
+            raise AssertionError(f"unexpected rpc {rpcid} {args[:1]}")
+
+        async def api_request(self, endpoint, body, **kwargs):
             if endpoint == "/v1/video:batchAsyncGenerateVideoStartImage":
                 self.i2v_calls += 1
                 assert body["requests"][0]["startImage"] == {"mediaId": "start-media-id"}
@@ -297,16 +303,19 @@ def test_stale_generated_media_id_recovers_local_asset_and_refreshes_same_record
             self.validation_calls = []
             self.upload_calls = 0
 
-        async def api_request(self, endpoint, body, **kwargs):
-            if endpoint.startswith("/v1/media/"):
-                self.validation_calls.append(endpoint)
-                if endpoint.endswith("stale-generated-id"):
-                    return {"status": 404, "data": {"error": {"message": "not found"}}}
-                if endpoint.endswith("refreshed-generated-id"):
-                    return {"status": 200, "data": {}}
-            if endpoint == "/v1/flow/uploadImage":
+        async def flow_rpc(self, rpcid, args, **kwargs):
+            if rpcid == "as29s":
+                self.validation_calls.append(f"/v1/media/{args[0]}")
+                if args[0] == "stale-generated-id":
+                    return {"status": 200, "error": "RPC_FAILED: [5]"}
+                if args[0] == "refreshed-generated-id":
+                    return {"status": 200, "data": [args[0]]}
+            if rpcid == "maseQ":
                 self.upload_calls += 1
-                return {"status": 200, "data": {"mediaId": "refreshed-generated-id"}}
+                return {"status": 200, "data": [["refreshed-generated-id", "current-project"]]}
+            raise AssertionError(f"unexpected rpc {rpcid} {args[:1]}")
+
+        async def api_request(self, endpoint, body, **kwargs):
             raise AssertionError(f"unexpected endpoint {endpoint}")
 
     bridge = Bridge()

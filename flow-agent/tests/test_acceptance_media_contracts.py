@@ -215,13 +215,16 @@ class _HistoryBridge:
     def _select_client_for_cost(self, _cost):
         return None
 
+    async def flow_rpc(self, rpcid, args, **kwargs):
+        if rpcid == "as29s" and args[0] in {"generated-image-id", "uploaded-image-id"}:
+            return {"status": 200, "data": [args[0]]}
+        if rpcid == "as29s" and args[0] == "nonexistent-media-id":
+            return {"status": 200, "error": "RPC_FAILED: [5]"}
+        raise AssertionError(f"Unexpected bridge rpc: {rpcid} {args[:1]}")
+
     async def api_request(self, endpoint, body=None, **kwargs):
         if endpoint == "/v1/credits":
             return {"status": 200, "data": {"credits": 1000}}
-        if endpoint in {"/v1/media/generated-image-id", "/v1/media/uploaded-image-id"}:
-            return {"status": 200, "data": {}}
-        if endpoint == "/v1/media/nonexistent-media-id":
-            return {"status": 404, "data": {"error": {"message": "not found"}}}
         raise AssertionError(f"Unexpected bridge request: {endpoint}")
 
 
@@ -432,22 +435,28 @@ def test_stale_exact_id_is_reuploaded_once_and_history_is_refreshed(monkeypatch,
         mime_type="image/png",
     )
 
+    # Uploaded IDs skip remote checks for 24 hours. Exercise an older entry.
+    history_store.upsert_history({**original, "timestamp": original["timestamp"] - 25 * 3600})
+
     class StaleBridge:
         def __init__(self):
             self.stale_checks = 0
             self.fresh_checks = 0
             self.upload_calls = 0
 
-        async def api_request(self, endpoint, body=None, **kwargs):
-            if endpoint == "/v1/media/stale-image-id":
+        async def flow_rpc(self, rpcid, args, **kwargs):
+            if rpcid == "as29s" and args[0] == "stale-image-id":
                 self.stale_checks += 1
-                return {"status": 404, "data": {"error": {"message": "not found"}}}
-            if endpoint == "/v1/media/refreshed-image-id":
+                return {"status": 200, "error": "RPC_FAILED: [5]"}
+            if rpcid == "as29s" and args[0] == "refreshed-image-id":
                 self.fresh_checks += 1
-                return {"status": 200, "data": {}}
-            if endpoint == "/v1/flow/uploadImage":
+                return {"status": 200, "data": [args[0]]}
+            if rpcid == "maseQ":
                 self.upload_calls += 1
-                return {"status": 200, "data": {"mediaId": "refreshed-image-id"}}
+                return {"status": 200, "data": [["refreshed-image-id", "project-a"]]}
+            raise AssertionError(f"Unexpected bridge rpc: {rpcid} {args[:1]}")
+
+        async def api_request(self, endpoint, body=None, **kwargs):
             raise AssertionError(f"Unexpected bridge request: {endpoint}")
 
     bridge = StaleBridge()

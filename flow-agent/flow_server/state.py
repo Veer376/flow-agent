@@ -6,6 +6,7 @@ Holds the ExtensionBridge singleton (read it through ``get_bridge()`` — never
 lifespan, the auth dependency, and the publish/history helpers.
 """
 
+import hmac
 import os
 import sys
 import uuid
@@ -15,13 +16,14 @@ import asyncio
 from typing import Optional
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 # Add parent dir to sys.path so flow_engine can be imported
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from flow_engine import ExtensionBridge
+from flow_engine.bridge import submission_client_id
 from flow_engine.generators.t2i import download_image, _parse_image_results
 
 from flow_server.config import OUTPUT_DIR, public_url
@@ -100,32 +102,53 @@ def set_bridge(b):
 async def lifespan(app: FastAPI):
     global bridge
     log.info("Starting Flow Agent Extension Bridge (OpenAI Interface)...")
-    bridge = ExtensionBridge()
-    bridge.set_orphan_handler(recover_orphan_response)
-    await bridge.start()
+    previous = bridge
+    current = ExtensionBridge()
+    current.set_orphan_handler(recover_orphan_response)
+    await current.start()
+    bridge = current
+    waiter = asyncio.create_task(current.wait_for_extension(timeout=30))
+    try:
+        yield
+    finally:
+        bridge = previous
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        await current.close()
 
-    # Run extension connection in background
-    asyncio.create_task(bridge.wait_for_extension(timeout=30))
-
-    yield
-
-    log.info("Closing Flow Agent Extension Bridge...")
-    if bridge:
-        await bridge.close()
 
 # Authentication Dependency
 security = HTTPBearer(auto_error=False)
 
 async def verify_api_key(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)):
     server_key = os.environ.get("SERVER_API_KEY")
-    if not server_key:
-        # If no key is defined in .env, auth is skipped (disabled)
-        return
-    if not credentials or credentials.credentials != server_key:
+    if not server_key or not server_key.strip():
+        raise HTTPException(status_code=503, detail="Set SERVER_API_KEY before using the local API.")
+    if not credentials or not hmac.compare_digest(credentials.credentials.encode(), server_key.encode()):
         raise HTTPException(
             status_code=401,
             detail="Invalid or missing API key. Please pass 'Authorization: Bearer <key>'"
         )
+
+
+async def bind_submission_account(request: Request, _=Depends(verify_api_key)):
+    """Bind a generation or upload to the sole connected profile."""
+    if request.method != "POST":
+        yield
+        return
+    current = get_bridge()
+    clients = current.connected_client_ids() if current else []
+    if not clients:
+        raise HTTPException(status_code=503, detail="Connect the Flow Agent extension first.")
+    targets = request.headers.getlist("x-client-id")
+    if len(clients) != 1 or (targets and targets != clients):
+        raise HTTPException(status_code=409, detail="Connect only the intended Flow Agent profile.")
+    token = submission_client_id.set(clients[0])
+    try:
+        yield
+    finally:
+        submission_client_id.reset(token)
+
 
 # Helper to check bridge health
 async def get_active_bridge() -> ExtensionBridge:

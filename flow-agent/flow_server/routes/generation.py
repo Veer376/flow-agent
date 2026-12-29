@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse
 from flow_server.config import OUTPUT_DIR, map_size_to_aspect
 from flow_server.models import (
     ImageGenerationRequest,
+    ImageLayersRequest,
+    ImageSvgRequest,
     VideoGenerationRequest,
     VideoGenerationResult,
     MusicGenerationRequest,
@@ -30,6 +32,8 @@ from flow_engine import DEFAULT_PROJECT, generate_music, download_music
 from flow_engine.bridge import target_client_id_var
 from flow_engine.config import CREDITS_PER_VIDEO
 from flow_engine.generators.t2i import generate_image, download_image
+from flow_engine.generators.layers import decompose_layers
+from flow_engine.generators.svg import generate_svg, SVG_ASPECTS
 
 # Setup logging (format configured centrally in flow_engine/__init__.py, imported above)
 log = logging.getLogger("flow_engine.openai_api")
@@ -305,6 +309,132 @@ async def _generate_image(req: ImageGenerationRequest, x_client_id: Optional[str
     }
 
 
+@router.post("/v1/images/layers", dependencies=[Depends(verify_api_key)])
+async def split_image_layers(req: ImageLayersRequest, x_client_id: Optional[str] = Header(None)):
+    """Split an image into registered transparent PNG layers (Nano Banana 3 Image Extract)."""
+    target_client_id_var.set(_header_string(x_client_id))
+    active_bridge = await get_active_bridge()
+    project_id = os.environ.get("DEFAULT_PROJECT", DEFAULT_PROJECT)
+
+    media_id = req.media_id
+    if not media_id:
+        if not req.image_base64:
+            raise HTTPException(status_code=400, detail="Provide media_id or image_base64.")
+        from flow_engine.generators.i2v import upload_image
+        media_bytes, mime_type = _decode_base64_media(req.image_base64)
+        if not mime_type.startswith("image/"):
+            raise HTTPException(status_code=400, detail=f"Layers need an image; received {mime_type}.")
+        temp_path = os.path.join(
+            OUTPUT_DIR,
+            f"layers_upload_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+            f"{extension_for_media(media_bytes, declared_mime=mime_type)}",
+        )
+        with open(temp_path, "wb") as f:
+            f.write(media_bytes)
+        try:
+            media_id = await upload_image(active_bridge, temp_path, project_id)
+        finally:
+            os.remove(temp_path)
+        if not media_id:
+            raise HTTPException(status_code=500, detail="Failed to upload the image to Google Flow.")
+
+    try:
+        layers = await decompose_layers(active_bridge, media_id, project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    timestamp = int(time.time())
+    outputs = []
+    for i, layer in enumerate(layers):
+        item = {
+            "index": i,
+            "media_id": layer["media_id"],
+            "width": layer["width"],
+            "height": layer["height"],
+        }
+        url = layer.get("url")
+        if url:
+            out_path = os.path.join(OUTPUT_DIR, f"flowagent_layer_{timestamp}_{media_id[:8]}_{i}.png")
+            if await download_image(active_bridge, url, out_path):
+                out_path = ensure_correct_extension(out_path)
+                served_url, _r2_key = await publish(os.path.basename(out_path), out_path)
+                item["url"] = served_url
+            else:
+                item["url"] = url
+                item["warning"] = "local download failed; url is the signed Google Flow link"
+        else:
+            item["warning"] = "could not resolve a download URL for this layer"
+        outputs.append(item)
+    return {"created": timestamp, "source_media_id": media_id, "data": outputs}
+
+
+@router.post("/v1/images/svg", dependencies=[Depends(verify_api_key)])
+async def generate_image_svg(req: ImageSvgRequest, x_client_id: Optional[str] = Header(None)):
+    """Generate a layered, editable SVG with Nano Banana 3 (Flow "SVG layers").
+
+    Text-to-SVG from the prompt, or image-to-SVG when base_media_id or
+    image_base64 is given. Returns the self-contained SVG file plus its layers
+    and a flattened PNG preview URL.
+    """
+    target_client_id_var.set(_header_string(x_client_id))
+    if req.aspect not in SVG_ASPECTS:
+        raise HTTPException(status_code=400, detail=f"Unknown aspect '{req.aspect}'. Choose from: {', '.join(SVG_ASPECTS)}")
+    active_bridge = await get_active_bridge()
+    project_id = os.environ.get("DEFAULT_PROJECT", DEFAULT_PROJECT)
+
+    base_media_id = req.base_media_id
+    if not base_media_id and req.image_base64:
+        from flow_engine.generators.i2v import upload_image
+        media_bytes, mime_type = _decode_base64_media(req.image_base64)
+        if mime_type not in ("image/png", "image/jpeg", "image/webp"):
+            raise HTTPException(status_code=400, detail=f"Image-to-SVG needs PNG, JPEG or WebP; received {mime_type}.")
+        temp_path = os.path.join(
+            OUTPUT_DIR,
+            f"svg_upload_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+            f"{extension_for_media(media_bytes, declared_mime=mime_type)}",
+        )
+        with open(temp_path, "wb") as f:
+            f.write(media_bytes)
+        try:
+            base_media_id = await upload_image(active_bridge, temp_path, project_id)
+        finally:
+            os.remove(temp_path)
+        if not base_media_id:
+            raise HTTPException(status_code=500, detail="Failed to upload the image to Google Flow.")
+
+    try:
+        result = await generate_svg(
+            active_bridge, req.prompt, project_id, aspect=req.aspect,
+            base_media_id=base_media_id, ref_media_ids=req.ref_media_ids, inline=req.inline,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    timestamp = int(time.time())
+    tag = (result.get("media_id") or uuid.uuid4().hex)[:8]
+    out_path = os.path.join(OUTPUT_DIR, f"flowagent_svg_{timestamp}_{tag}.svg")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(result["svg"])
+    served_url, r2_key = await publish(os.path.basename(out_path), out_path)
+    await append_to_history(
+        "image", served_url, req.prompt, result.get("media_id"), r2_key,
+        local_path=out_path, project_id=project_id, mime_type="image/svg+xml",
+    )
+    return {
+        "created": timestamp,
+        "media_id": result.get("media_id"),
+        "workflow_id": result.get("workflow_id"),
+        "url": served_url,
+        "svg": result["svg"],
+        "preview_url": result.get("preview_url"),
+        "layers": [
+            {"name": l.get("display_name"), "mime": l.get("mime"), "media_id": l.get("media_id")}
+            for l in result.get("layers", [])
+        ],
+        "warnings": result.get("warnings", []),
+    }
+
+
 @router.post(
     "/v1/videos/generations",
     dependencies=[Depends(verify_api_key)],
@@ -437,9 +567,17 @@ async def _generate_video(req: VideoGenerationRequest, x_client_id: Optional[str
     try:
         cred_res = await active_bridge.api_request("/v1/credits", body=None, captcha_action=None, method="GET")
         cred_data = cred_res.get("data", cred_res) if isinstance(cred_res, dict) else {}
-        balance = int(cred_data.get("credits", 0))
-    except Exception:
-        balance = None
+        if (not isinstance(cred_res, dict)
+                or cred_res.get("status", 200) != 200
+                or not isinstance(cred_data, dict)
+                or "credits" not in cred_data):
+            reason = cred_res.get("error", "invalid credit response") if isinstance(cred_res, dict) else "invalid credit response"
+            raise HTTPException(status_code=503, detail=f"Flow credit balance unavailable: {reason}")
+        balance = int(cred_data["credits"])
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Flow credit balance unavailable") from exc
 
     if balance is not None:
         affordable = balance // cost_each
@@ -610,8 +748,17 @@ async def _generate_video(req: VideoGenerationRequest, x_client_id: Optional[str
 
         dl_success = await download_video(active_bridge, media_id, out_path)
         if not dl_success:
-            log.error(f"Download failed for media_id: {media_id}")
-            return None
+            # Remote generation is already complete at this point.  Do not turn
+            # a retrieval failure into a failed paid generation: preserve the
+            # media_id so callers can defer download/reconciliation.
+            log.warning(f"Download failed for media_id: {media_id}; preserving remote result")
+            return {
+                "url": None,
+                "media_id": media_id,
+                "r2_key": None,
+                "local_path": None,
+                "warning": "generated remotely; local download deferred",
+            }
 
         out_path = ensure_correct_extension(out_path)
         filename = os.path.basename(out_path)
@@ -629,16 +776,20 @@ async def _generate_video(req: VideoGenerationRequest, x_client_id: Optional[str
 
     for r in results:
         if r:
-            data_outputs.append({"url": r["url"], "media_id": r.get("media_id")})
-            await append_to_history(
-                "video",
-                r["url"],
-                req.prompt,
-                r.get("media_id"),
-                r.get("r2_key"),
-                local_path=r.get("local_path"),
-                project_id=project_id,
-            )
+            item = {"url": r.get("url"), "media_id": r.get("media_id")}
+            if r.get("warning"):
+                item["warning"] = r["warning"]
+            data_outputs.append(item)
+            if r.get("url"):
+                await append_to_history(
+                    "video",
+                    r["url"],
+                    req.prompt,
+                    r.get("media_id"),
+                    r.get("r2_key"),
+                    local_path=r.get("local_path"),
+                    project_id=project_id,
+                )
 
     if not data_outputs:
         raise HTTPException(status_code=500, detail="Failed to complete video generations or downloads.")

@@ -16,6 +16,7 @@ from .config import DEFAULT_PROJECT
 from flow_server.media_history import get_revalidated_upload_id, record_uploaded_media
 from flow_server.media_types import sniff_media_type
 
+
 log = logging.getLogger("flow_engine.upload")
 
 DEFAULT_PROJECT_ID = DEFAULT_PROJECT
@@ -72,70 +73,32 @@ async def upload_video(
                 await bridge.close()
             return {"mediaId": cached_media_id, "cached": True}
 
-    # Step 1: Get session URL via extension's trpc_request
-    token = bridge._flow_key
-    rid = str(uuid.uuid4())[:8]
-    fut = asyncio.get_event_loop().create_future()
-    bridge._pending[rid] = fut
-
-    await bridge._ws.send(json.dumps({
-        "id": rid,
-        "method": "trpc_request",
-        "params": {
-            "url": "https://labs.google/fx/api/upload-video?action=start",
-            "method": "POST",
-            "headers": {
-                "X-Upload-Project-Id": project_id,
-                "X-Upload-Content-Type": mime_type,
-                "X-Upload-Content-Length": str(video_size),
-            },
-        },
-    }))
-
+    # Flow's web app uploads videos with a Scotty resumable upload to
+    # /upload/v1/flow/upload/video/{projectId} on flow.google.com (seen in
+    # Flow's bundle 2026-12-12). The extension runs it inside the Flow tab so
+    # the session cookies apply. The old labs.google upload-video + bearer
+    # flow was retired with the move to cookie auth.
+    import base64
+    with open(video_path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode()
+    log.info("Uploading video through the Flow tab (%d bytes)...", video_size)
     try:
-        r = await asyncio.wait_for(fut, timeout=20)
-    except asyncio.TimeoutError:
+        result = await bridge.page_upload_video(
+            project_id, b64, mime_type, os.path.basename(video_path))
+    finally:
         if own_bridge:
             await bridge.close()
-        raise TimeoutError("Step 1 timeout")
 
-    if own_bridge:
-        await bridge.close()
-
-    session_url = r.get("data", {}).get("sessionUrl", "")
-    auth_token = token or ""
-
-    if not session_url:
-        raise RuntimeError(f"No session URL: {json.dumps(r)[:500]}")
-
-    log.info("Got session URL")
-
-    # Step 2: PUT via curl (async, non-blocking)
-    log.info("Uploading %d bytes via curl...", video_size)
-    proc = await asyncio.create_subprocess_exec(
-        "curl", "-X", "PUT", session_url,
-        "-H", f"Content-Type: {mime_type}",
-        "-H", f"Authorization: Bearer {auth_token}",
-        "-H", "X-Goog-Upload-Command: upload, finalize",
-        "-H", "X-Goog-Upload-Offset: 0",
-        "--data-binary", f"@{video_path}",
-        "--max-time", "120",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE
-    )
-    stdout, stderr = await proc.communicate()
-
-    if proc.returncode != 0:
-        raise RuntimeError(f"curl failed: {stderr.decode('utf-8', errors='ignore')[:500]}")
-
-    stdout_str = stdout.decode('utf-8', errors='ignore')
-    if not stdout_str.strip():
-        raise RuntimeError("Empty response from upload")
-
-    data = json.loads(stdout_str)
-    media_id = data.get("mediaId") or data.get("name") or data.get("id")
-    if not media_id and isinstance(data.get("media"), dict):
-        media_id = data["media"].get("name") or data["media"].get("mediaId")
+    data = result.get("data")
+    media_id = None
+    if isinstance(data, dict):
+        media_id = data.get("mediaId") or data.get("media_id")
+        media = data.get("media")
+        if not media_id and isinstance(media, dict):
+            media_id = media.get("name") or media.get("mediaId")
+    if result.get("error") or not media_id:
+        raise RuntimeError("Video upload failed. Verify the selected project and your access in Flow.")
+    data = {"mediaId": media_id, "raw": data}
 
     if media_id:
         log.info("SUCCESS! media_id = %s", media_id)

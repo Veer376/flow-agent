@@ -1,53 +1,71 @@
 """Flow Engine — ExtensionBridge.
 
-WebSocket + HTTP server that communicates with the Chrome extension.
-Handles auth token capture, API proxying, and request/response routing.
-Supports multiple concurrent extension clients (multi-PC/multi-browser setup).
+Extension request and response routing on the local API's paired connection.
 """
 
 import time as _time
 import contextvars
 
 import asyncio
-import hmac
 import json
 import logging
-import random
-import secrets
-import threading
+import re
 import uuid
-from http.server import HTTPServer, BaseHTTPRequestHandler
-
-import websockets
+from typing import Any
 
 target_client_id_var = contextvars.ContextVar("target_client_id", default=None)
+# The API binds an approved account for the entire submission. Unlike the
+# optional route target, this value survives nested uploads and polling.
+submission_client_id = contextvars.ContextVar("submission_client_id", default=None)
 
 from .config import (
-    WS_PORT, HTTP_PORT, API_BASE, API_KEY,
-    CLIENT_CTX, USER_AGENTS, API_REQUEST_TIMEOUT,
+    API_BASE, API_REQUEST_TIMEOUT,
     MAX_CONCURRENT_REQUESTS, REQUEST_MIN_INTERVAL,
 )
-from .http_bridge import ExtensionHttpRegistry
 
 log = logging.getLogger("flow_engine.bridge")
 
 
-class ExtensionBridge:
-    """WebSocket server that Chrome extensions connect to."""
+_SIGNED_MEDIA_URL_RE = re.compile(
+    r"https://(?:storage\.googleapis\.com/ai-sandbox-videofx|flow-content\.google/(?:image|video))/[^\"'\\\s]+"
+)
 
-    # Seconds to wait after server boot before allowing generation requests.
-    # Prevents UNUSUAL_ACTIVITY errors caused by 40+ browsers reconnecting
-    # simultaneously and the first request landing before Google stabilises.
+
+def _extract_signed_media_url(value, media_id: str | None = None) -> str | None:
+    """Find a concrete Flow CDN/GCS media URL inside a TRPC response payload."""
+    if isinstance(value, str):
+        match = _SIGNED_MEDIA_URL_RE.search(value.replace("\\u0026", "&").replace("\\/", "/"))
+        if match and (not media_id or media_id in match.group(0)):
+            return match.group(0)
+        return None
+    if isinstance(value, dict):
+        for nested in value.values():
+            found = _extract_signed_media_url(nested, media_id)
+            if found:
+                return found
+        return None
+    if isinstance(value, (list, tuple)):
+        for nested in value:
+            found = _extract_signed_media_url(nested, media_id)
+            if found:
+                return found
+    return None
+
+
+class ExtensionBridge:
+    """Dispatch requests over the paired connection to the selected profile."""
+
     STARTUP_COOLDOWN = 10
 
-    def __init__(self, session_ttl_sec: float = 15.0):
-        self._clients: dict[str, websockets.WebSocketServerProtocol] = {}  # client_id -> WebSocket
+    def __init__(self):
+        self._clients: dict[str, Any] = {}  # client_id -> WebSocket
+        self._auth_errors: dict[str, str] = {}
         self._tokens: dict[str, str] = {}         # client_id -> flowKey
         self._states: dict[str, str] = {}         # client_id -> state ('idle' | 'running')
         self._tiers: dict[str, str] = {}          # client_id -> sku ('G1_FREEMIUM' free | 'G1_TIER1' pro)
         self._credits: dict[str, int] = {}        # client_id -> last-known credit balance
         self._pending: dict[str, asyncio.Future] = {}
-        self._connected = asyncio.Event()
+        self._request_clients: dict[str, str] = {}
         self._loop = None
         self._boot_time = _time.monotonic()  # for startup cooldown
 
@@ -55,69 +73,29 @@ class ExtensionBridge:
         self._req_meta: dict[str, dict] = {}
         self._orphan_handler = None
         self._seen_ids: dict[str, bool] = {}
-
         # Client-specific rate limiting
         self._client_sems: dict[str, asyncio.Semaphore] = {}
         self._client_locks: dict[str, asyncio.Lock] = {}
         self._client_last_request_at: dict[str, float] = {}
-        self._http_server = None
-        self._callback_secret = secrets.token_urlsafe(32)
-        self.http_registry = ExtensionHttpRegistry(session_ttl_sec=session_ttl_sec)
+        self._auth_recovery_tasks: dict[str, asyncio.Task] = {}
+
+    def connected_client_ids(self):
+        return sorted(self._clients)
+
+    def client_has_flow_key(self, client_id):
+        return bool(self._tokens.get(client_id))
+
+    def invalidate_flow_key(self, client_id):
+        self._tokens.pop(client_id, None)
 
     def is_extension_connected(self) -> bool:
-        return bool(self._clients) or self.http_registry.has_online_session()
+        return bool(self._clients)
 
     def has_flow_key(self) -> bool:
-        return bool(any(self._tokens.values()) or self.http_registry.get_flow_key())
+        return any(self.client_has_flow_key(cid) for cid in self.connected_client_ids())
 
     def active_transport(self) -> str:
-        if self.http_registry.has_online_session():
-            return "http"
         return "ws" if self._clients else "none"
-
-    def register_http_session(self, session_id, flow_key=None, *, secret=None, meta=None):
-        resolved_secret = secret or self._callback_secret
-        result = self.http_registry.hello(session_id, flow_key, resolved_secret, meta)
-        if flow_key:
-            self._tokens[str(session_id)] = flow_key
-            self._states[str(session_id)] = "idle"
-            self._connected.set()
-        return result
-
-    def enqueue_http_command(self, command):
-        return self.http_registry.enqueue(None, command)
-
-    def poll_http_commands(self, session_id, max_commands=10):
-        return self.http_registry.poll(session_id, max_commands=max_commands)
-
-    def verify_http_session_authorization(self, session_id, authorization):
-        return self.http_registry.verify_authorization(session_id, authorization)
-
-    def verify_callback_authorization(self, authorization):
-        candidate = ""
-        if isinstance(authorization, str):
-            scheme, separator, value = authorization.partition(" ")
-            if separator and scheme.lower() == "bearer":
-                candidate = value.strip()
-        return hmac.compare_digest(candidate, self._callback_secret)
-
-    @property
-    def _ws(self):
-        """Compatibility property for legacy code that accesses bridge._ws.
-        Returns the first connected WebSocket client."""
-        for ws in self._clients.values():
-            if ws:
-                return ws
-        return None
-
-    @property
-    def _flow_key(self):
-        """Compatibility property for legacy code that accesses bridge._flow_key.
-        Returns the first captured token in the pool."""
-        for tok in self._tokens.values():
-            if tok:
-                return tok
-        return None
 
     def _get_client_rate_limit(self, client_id):
         """Build or retrieve client-specific concurrency semaphore and spacing lock."""
@@ -141,86 +119,33 @@ class ExtensionBridge:
         while len(self._req_meta) > max_keep:
             oldest = next(iter(self._req_meta))
             self._req_meta.pop(oldest, None)
-
-    def _is_free(self, cid) -> bool:
-        """Free-tier client? Freemium accounts are spent first so paid/pro
-        credits are preserved. Unknown tier is treated as free (spend it early)."""
-        return self._tiers.get(cid, "G1_FREEMIUM") != "G1_TIER1"
+            if oldest not in self._pending:
+                self._request_clients.pop(oldest, None)
 
     def _select_client(self) -> str | None:
-        """True Round-Robin load balancer across all connected active workers."""
-        if not hasattr(self, "_rr_index"):
-            self._rr_index = 0
-
-        connected_ids = sorted(list(self._clients.keys()))
-        if not connected_ids:
-            return "__http__" if self.http_registry.has_online_session() else None
-
-        # Filter clients with active tokens
-        with_tokens = [cid for cid in connected_ids if self._tokens.get(cid)]
-        pool = with_tokens if with_tokens else connected_ids
-
-        # Prioritize idle clients if available
-        idle_pool = [cid for cid in pool if self._states.get(cid) == "idle"]
-        target_pool = idle_pool if idle_pool else pool
-
-        # True Round-Robin pick
-        selected = target_pool[self._rr_index % len(target_pool)]
-        self._rr_index = (self._rr_index + 1) % 1000000
-        return selected
+        """Never choose between accounts or silently switch an active request."""
+        clients = self.connected_client_ids()
+        selected = submission_client_id.get()
+        if len(clients) != 1 or (selected and selected != clients[0]):
+            return None
+        return clients[0]
 
     def _select_client_for_cost(self, cost: int) -> str | None:
-        """Pick a client that can afford `cost` credits, prioritizing FREE (G1_FREEMIUM)
-        accounts first so daily renewable 50 credits are spent before touching Pro credits.
-        Uses Round-Robin within each tier pool."""
-        if cost <= 0:
-            return self._select_client()
-
-        if not hasattr(self, "_rr_index"):
-            self._rr_index = 0
-
-        connected_ids = sorted(list(self._clients.keys()))
-        if not connected_ids:
-            return None
-
-        def _affordable(cid):
-            bal = self._credits.get(cid)
-            return bal is None or bal >= cost
-
-        # 1. First priority: Free accounts with enough credits (drain daily 50 credits first)
-        free_pool = [c for c in connected_ids if self._is_free(c) and _affordable(c) and self._tokens.get(c)]
-        if not free_pool:
-            free_pool = [c for c in connected_ids if self._is_free(c) and _affordable(c)]
-
-        if free_pool:
-            idle_free = [c for c in free_pool if self._states.get(c) == "idle"]
-            target_pool = idle_free if idle_free else free_pool
-            selected = target_pool[self._rr_index % len(target_pool)]
-            self._rr_index = (self._rr_index + 1) % 1000000
-            return selected
-
-        # 2. Second priority (when free credits run out): Pro accounts
-        pro_pool = [c for c in connected_ids if not self._is_free(c) and _affordable(c) and self._tokens.get(c)]
-        if not pro_pool:
-            pro_pool = [c for c in connected_ids if not self._is_free(c) and _affordable(c)]
-
-        if pro_pool:
-            idle_pro = [c for c in pro_pool if self._states.get(c) == "idle"]
-            target_pool = idle_pro if idle_pro else pro_pool
-            selected = target_pool[self._rr_index % len(target_pool)]
-            self._rr_index = (self._rr_index + 1) % 1000000
-            return selected
-
+        """The video route checks this client's live balance before submission."""
         return self._select_client()
 
     async def send_message_to(self, client_id, msg):
-        """Send message to a specific client in the pool."""
-        if client_id == "__http__" or self.http_registry.is_connected(client_id):
-            return self.http_registry.enqueue(None if client_id == "__http__" else client_id, msg)
+        """Recheck the account at dispatch, after any waits or uploads."""
+        selected = submission_client_id.get()
+        if selected and (client_id != selected or self._select_client() != selected):
+            return False
         ws = self._clients.get(client_id)
         if not ws:
             log.warning("Client %s not connected", client_id)
             return False
+        req_id = msg.get("id")
+        if req_id:
+            self._request_clients[req_id] = client_id
         try:
             if hasattr(ws, "send_text"):
                 await ws.send_text(json.dumps(msg))
@@ -228,75 +153,72 @@ class ExtensionBridge:
                 await ws.send(json.dumps(msg))
             return True
         except Exception as e:
+            self._request_clients.pop(req_id, None)
             log.warning("Failed to send message to client %s: %s", client_id, e)
             return False
 
-    async def send_message(self, msg):
-        """Broadcast message to all connected clients (legacy fallback)."""
-        for cid in list(self._clients.keys()):
-            await self.send_message_to(cid, msg)
-
     async def handle_fastapi_ws(self, ws):
-        """Handle FastAPI WebSocket connection session."""
-        # Setup temporary client ID until extension self-registers
-        client_id = f"client_{uuid.uuid4().hex[:6]}"
-
-        import os
-        space_id = os.environ.get("SPACE_ID")
-        if space_id:
-            author, name = space_id.split("/")
-            subdomain = f"{author.lower()}-{name.lower()}".replace("_", "-")
-            callback_url = f"https://{subdomain}.hf.space/api/ext/callback"
-        else:
-            callback_url = f"http://{ws.url.netloc}/api/ext/callback"
-
-        # Send callback config
+        """Bind a paired connection once. Replies are acknowledged on the same socket."""
+        client_id = None
         try:
-            await ws.send_text(json.dumps({
-                "type": "callback_config",
-                "secret": self._callback_secret,
-                "callback_url": callback_url
-            }))
-        except Exception as e:
-            log.warning("FastAPI WS initial setup failed: %s", e)
-            return
-
-        try:
+            hello = await asyncio.wait_for(ws.receive_json(), timeout=5)
+            if not isinstance(hello, dict) or hello.get("type") != "extension_ready":
+                await ws.close(code=1008)
+                return
+            name = hello.get("clientId")
+            if not isinstance(name, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,96}", name) or name in self._clients:
+                await ws.close(code=1008)
+                return
+            client_id = name
+            self._clients[client_id] = ws
+            self._states[client_id] = "idle"
+            self.invalidate_flow_key(client_id)
+            if hello.get("flowKeyPresent") is True:
+                self._tokens[client_id] = "ready"
+            else:
+                asyncio.create_task(self._request_flow_tab_for(client_id))
             while True:
-                raw = await ws.receive_text()
-                data = json.loads(raw)
-                client_id = await self._handle_message_with_client(data, ws, client_id)
-        except Exception as e:
-            log.warning("FastAPI WebSocket disconnected for client %s: %s", client_id, e)
+                data = await ws.receive_json()
+                if not isinstance(data, dict):
+                    break
+                if data.get("type") == "session_ready":
+                    self._tokens[client_id] = "ready"
+                elif data.get("type") == "session_unavailable":
+                    self.invalidate_flow_key(client_id)
+                elif data.get("type") == "ping":
+                    await ws.send_json({"type": "pong"})
+                elif isinstance(data.get("id"), str):
+                    req_id = data["id"]
+                    # Reconnects may redeliver a reply. Only recognized jobs
+                    # can update pending or recoverable results.
+                    if self._request_clients.get(req_id) == client_id and (
+                        req_id in self._pending or req_id in self._req_meta
+                    ):
+                        self._route_response(req_id, data)
+                    await ws.send_json({"type": "ack", "id": req_id})
+                else:
+                    await ws.close(code=1008)
+                    break
+        except Exception as error:
+            log.info("Extension disconnected (%s)", type(error).__name__)
         finally:
-            self._clients.pop(client_id, None)
-            self._tokens.pop(client_id, None)
-            self._states.pop(client_id, None)
-            self._tiers.pop(client_id, None)
-            self._credits.pop(client_id, None)
-            self._client_sems.pop(client_id, None)
-            self._client_locks.pop(client_id, None)
-            self._client_last_request_at.pop(client_id, None)
-            if not self._clients:
-                self._connected.clear()
+            if client_id is not None and self._clients.get(client_id) is ws:
+                self._clients.pop(client_id, None)
+                for pool in (self._tokens, self._states, self._tiers, self._credits, self._auth_errors,
+                             self._client_sems, self._client_locks, self._client_last_request_at):
+                    pool.pop(client_id, None)
+                task = self._auth_recovery_tasks.pop(client_id, None)
+                if task:
+                    task.cancel()
 
     async def start(self):
-        """Start WS server and HTTP callback server."""
-        self._loop = asyncio.get_event_loop()
-        self._start_http_server()
-
-        # Bind to 0.0.0.0 to allow other PCs on local network to connect
-        self._ws_server = await websockets.serve(
-            self._on_connect, "0.0.0.0", WS_PORT
-        )
-        log.info("WebSocket server on ws://0.0.0.0:%d", WS_PORT)
-        log.info("HTTP callback on http://0.0.0.0:%d", HTTP_PORT)
-        log.info("Waiting for Chrome extensions to connect...")
+        """Attach to FastAPI's loop without opening additional sockets."""
+        self._loop = asyncio.get_running_loop()
 
     async def wait_for_extension(self, timeout=90, max_retries=3, auto_fix=True):
         """Wait until at least one extension connects and captures a token."""
         start_time = self._loop.time()
-        while not self._clients:
+        while not self.is_extension_connected():
             if self._loop.time() - start_time > timeout:
                 log.error("No extensions connected within %ds", timeout)
                 return False
@@ -304,148 +226,96 @@ class ExtensionBridge:
 
         # Wait briefly for cached token to arrive
         start_time = self._loop.time()
-        while not any(self._tokens.values()):
+        while not await self.health_check():
             if self._loop.time() - start_time > 2.0:
                 break
             await asyncio.sleep(0.2)
 
-        if any(self._tokens.values()):
+        if await self.health_check():
             return True
 
         if not auto_fix:
-            return any(self._tokens.values())
+            return await self.health_check()
 
         log.info("Extensions connected but no auth tokens — requesting flow tabs...")
-        for cid in list(self._clients.keys()):
-            if not self._tokens.get(cid):
+        for cid in self.connected_client_ids():
+            if not self.client_has_flow_key(cid):
                 await self._request_flow_tab_for(cid)
 
         # Wait for a token to arrive after requesting flow tabs
         start_time = self._loop.time()
-        while not any(self._tokens.values()):
+        while not await self.health_check():
             if self._loop.time() - start_time > 20.0:
                 break
             await asyncio.sleep(0.5)
 
-        return any(self._tokens.values())
-
-    async def _wait_for_ws(self):
-        while not self._clients:
-            await asyncio.sleep(0.5)
-
-    async def _wait_for_token(self, timeout):
-        self._connected.clear()
-        try:
-            await asyncio.wait_for(self._connected.wait(), timeout)
-            return True
-        except asyncio.TimeoutError:
-            return any(self._tokens.values())
+        return await self.health_check()
 
     async def _request_flow_tab_for(self, client_id):
         """Ask specific extension to open or refresh a Flow tab."""
-        if client_id not in self._clients:
+        if client_id not in self.connected_client_ids():
             return
-        if self._tokens.get(client_id):
+        if self.client_has_flow_key(client_id):
             return
         try:
-            log.info("Requesting client %s to open/refresh Flow tab...", client_id)
-            await self.send_message_to(client_id, {"method": "open_flow_tab"})
-            await asyncio.sleep(8)
-            await self.send_message_to(client_id, {"method": "refresh_flow_tab"})
+            await self._force_refresh_client(client_id)
         except Exception as e:
             log.debug("Failed to request flow tab for client %s: %s", client_id, e)
 
     async def _force_refresh_client(self, client_id):
-        """Force a client to reload its Flow tab and re-capture a fresh token,
-        bypassing the extension's 50-min freshness cache. Used to self-heal a
-        stale token (Google invalidates via inactivity before the cache expires)
-        or a stale reCAPTCHA session.
-        """
-        if client_id not in self._clients and not self.http_registry.is_connected(client_id) and client_id != "__http__":
-            return
+        task = self._auth_recovery_tasks.get(client_id)
+        if task is None:
+            task = asyncio.create_task(self._refresh_client_auth(client_id))
+            self._auth_recovery_tasks[client_id] = task
         try:
-            log.info("Force-refreshing Flow tab for client %s (stale token/captcha self-heal)...", client_id)
-            self._tokens.pop(client_id, None)
-            await self.send_message_to(client_id, {"method": "force_refresh", "force": True})
-            await asyncio.sleep(6)
-        except Exception as e:
-            log.debug("Force-refresh failed for client %s: %s", client_id, e)
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and self._auth_recovery_tasks.get(client_id) is task:
+                self._auth_recovery_tasks.pop(client_id, None)
 
-    async def _request_flow_tab(self):
-        """Fallback that triggers open_flow_tab on all connected clients."""
-        for cid in list(self._clients.keys()):
-            await self._request_flow_tab_for(cid)
+    async def _refresh_client_auth(self, client_id):
+        """Wait for the extension's correlated recovery outcome, not token polling."""
+        if client_id not in self.connected_client_ids():
+            return False
+        req_id = str(uuid.uuid4())
+        future = self._loop.create_future()
+        self._pending[req_id] = future
+        self.invalidate_flow_key(client_id)
+        try:
+            sent = await self.send_message_to(client_id, {
+                "id": req_id, "method": "force_refresh", "force": True,
+            })
+            if not sent:
+                self._auth_errors[client_id] = "EXTENSION_DISCONNECTED"
+                return False
+            # Session fetch (8s) + page fallback (15s) + transport overhead.
+            result = await asyncio.wait_for(future, timeout=35)
+            if result.get("ok") is True and client_id in self._clients:
+                self._tokens[client_id] = "ready"
+                self._auth_errors.pop(client_id, None)
+                return True
+            self._auth_errors[client_id] = str(result.get("error") or "FLOW_AUTH_CAPTURE_FAILED")
+            self.invalidate_flow_key(client_id)
+            return False
+        except asyncio.TimeoutError:
+            self._auth_errors[client_id] = "EXTENSION_AUTH_RESPONSE_TIMEOUT"
+            return False
+        except Exception:
+            self._auth_errors[client_id] = "EXTENSION_AUTH_TRANSPORT_FAILED"
+            return False
+        finally:
+            self._finish_waiting(req_id)
+            if not future.done():
+                future.cancel()
 
     async def health_check(self):
-        """Quick check if at least one extension is ready with valid token."""
-        active_clients = [cid for cid in self._clients if self._tokens.get(cid)]
-        return bool(active_clients or (self.http_registry.has_online_session() and self.http_registry.get_flow_key()))
+        """Report only currently connected extension sessions."""
+        return self.has_flow_key()
 
-    async def _on_connect(self, ws):
-        """Handle raw WebSocket connections."""
-        client_id = f"client_{uuid.uuid4().hex[:6]}"
-        log.info("Extension connected via raw WebSocket!")
-        try:
-            async for raw in ws:
-                data = json.loads(raw)
-                client_id = await self._handle_message_with_client(data, ws, client_id)
-        except Exception as e:
-            log.warning("Raw WebSocket disconnected for client %s: %s", client_id, e)
-        finally:
-            self._clients.pop(client_id, None)
-            self._tokens.pop(client_id, None)
-            self._states.pop(client_id, None)
-            self._tiers.pop(client_id, None)
-            self._credits.pop(client_id, None)
-            self._client_sems.pop(client_id, None)
-            self._client_locks.pop(client_id, None)
-            self._client_last_request_at.pop(client_id, None)
-            if not self._clients:
-                self._connected.clear()
-
-    async def _handle_message_with_client(self, data, ws, current_client_id):
-        msg_type = data.get("type")
-
-        if msg_type == "extension_ready":
-            client_id = data.get("clientId") or current_client_id
-            if client_id != current_client_id:
-                self._clients.pop(current_client_id, None)
-                self._tokens.pop(current_client_id, None)
-                self._states.pop(current_client_id, None)
-                self._tiers.pop(current_client_id, None)
-                self._credits.pop(current_client_id, None)
-            self._clients[client_id] = ws
-            self._states[client_id] = "idle"
-            log.info("Extension client ready: %s (total: %d)", client_id, len(self._clients))
-
-            # If client connects without a token, trigger an automatic flow tab refresh in the background
-            if not data.get("flowKeyPresent"):
-                log.info("Client %s has no cached token. Triggering auto token refresh...", client_id)
-                asyncio.create_task(self._request_flow_tab_for(client_id))
-            return client_id
-
-        elif msg_type == "token_captured":
-            flow_key = data.get("flowKey")
-            self._tokens[current_client_id] = flow_key
-            log.info("Token captured for client: %s", current_client_id)
-            self._connected.set()
-            return current_client_id
-
-        elif msg_type in ("pong", "ping"):
-            if msg_type == "ping":
-                try:
-                    await ws.send(json.dumps({"type": "pong"}))
-                except Exception:
-                    pass
-            return current_client_id
-
-        else:
-            req_id = data.get("id")
-            self._route_response(req_id, data)
-            return current_client_id
-
-    def _resolve_pending(self, req_id, data):
-        self._route_response(req_id, data)
+    def _finish_waiting(self, req_id):
+        self._pending.pop(req_id, None)
+        if req_id not in self._req_meta:
+            self._request_clients.pop(req_id, None)
 
     def _route_response(self, req_id, data):
         """Route an extension response. Fast path resolves the waiting future;
@@ -454,11 +324,12 @@ class ExtensionBridge:
         idempotent: a redelivered id is acknowledged but not acted on twice."""
         if not req_id:
             return
+        self._request_clients.pop(req_id, None)
         fut = self._pending.get(req_id)
-        if fut is not None:
-            if not fut.done():
-                self._mark_seen(req_id)
-                fut.set_result(data)
+        if fut is not None and not fut.done():
+            self._req_meta.pop(req_id, None)
+            self._mark_seen(req_id)
+            fut.set_result(data)
             return
         # Duplicate of an already-handled response (extension retried after the
         # ack was lost) — acknowledge silently, don't recover it again.
@@ -475,55 +346,125 @@ class ExtensionBridge:
         else:
             log.warning("Dropped orphan response for %s (no handler)", req_id)
 
-    def handle_http_callback(self, data):
-        """Called from HTTP thread when extension sends callback."""
-        req_id = data.get("id")
-        if req_id:
-            # Ack known ids (waiting, recoverable, or already-seen duplicates)
-            # so the extension's durable outbox stops retrying. Route it on the
-            # loop thread; _route_response dedups and recovers as needed.
-            if (req_id in self._pending or req_id in self._req_meta
-                    or req_id in self._seen_ids):
-                if self._loop is not None:
-                    self._loop.call_soon_threadsafe(self._resolve_pending, req_id, data)
-                return True
-        if data.get("type") == "token_captured":
-            client_id = data.get("session_id") or data.get("sessionId") or data.get("clientId") or next(iter(self._clients.keys()), "__http__")
-            if client_id:
-                self._tokens[client_id] = data.get("flowKey")
-                self._states[client_id] = "idle"
+    async def request_media_url(self, media_id: str, client_id: str | None = None, timeout: float = 30,
+                                kind: str | None = None) -> str | None:
+        """Ask the extension to resolve Google's short-lived signed media URL.
 
-                self.http_registry.hello(str(client_id), data.get("flowKey"), self._callback_secret)
-                if self._loop is not None:
-                    self._loop.call_soon_threadsafe(self._connected.set)
-            return True
-        if data.get("type") in ("extension_ready", "ping", "media_urls_refresh"):
-            session_id = data.get("session_id") or data.get("sessionId")
-            return bool(session_id and self.http_registry.touch(str(session_id)))
-        return False
-
-    async def request_media_url(self, media_id: str, client_id: str | None = None, timeout: float = 30) -> str | None:
-        """Ask the extension to resolve Google's short-lived signed media URL."""
+        kind ("image" or "video") selects the asset: a video's media id also
+        has a thumbnail under /image/, which must not be returned for videos.
+        """
         client_id = client_id or target_client_id_var.get() or self._select_client()
         if not client_id:
             return None
         req_id = str(uuid.uuid4())
         future = self._loop.create_future()
         self._pending[req_id] = future
-        sent = await self.send_message_to(client_id, {"id": req_id, "method": "get_media_url", "params": {"media_id": media_id}})
+        params = {"media_id": media_id}
+        if kind:
+            params["kind"] = kind
+        sent = await self.send_message_to(client_id, {"id": req_id, "method": "get_media_url", "params": params})
         if not sent:
-            self._pending.pop(req_id, None)
+            self._finish_waiting(req_id)
             return None
         try:
             result = await asyncio.wait_for(future, timeout=timeout)
             if isinstance(result, dict):
                 data = result.get("result", result)
-                return data.get("url") if isinstance(data, dict) else None
+                url = data.get("url") if isinstance(data, dict) else None
+                # Modern Flow may return its authenticated TRPC resolver URL
+                # rather than the final signed CDN URL. Resolve that URL from
+                # browser context (where Flow cookies/auth exist) and extract
+                # the concrete flow-content/GCS URL from the response payload.
+                if kind and isinstance(url, str) and f"/{kind}/" not in url:
+                    # Older extensions return the first signed URL, which for a
+                    # video is its /image/ thumbnail. Never hand that back.
+                    log.warning("Media %s resolved to a non-%s URL; ignoring it", media_id, kind)
+                    return None
+                if isinstance(url, str) and "/fx/api/trpc/" in url:
+                    try:
+                        resolved = await self.api_request(
+                            url,
+                            body=None,
+                            captcha_action="",
+                            method="GET",
+                            client_id=client_id,
+                        )
+                        signed = _extract_signed_media_url(resolved, media_id)
+                        if signed:
+                            return signed
+                    except Exception as exc:
+                        log.warning("Could not resolve authenticated media URL for %s: %s", media_id, exc)
+                return url
         except asyncio.TimeoutError:
             log.warning("Timed out resolving signed media URL for %s", media_id)
         finally:
-            self._pending.pop(req_id, None)
+            self._finish_waiting(req_id)
         return None
+
+    async def page_upload_video(self, project_id: str, b64: str, mime_type: str,
+                                file_name: str, client_id: str | None = None,
+                                timeout: float = 600) -> dict:
+        """Upload a video through the extension's Flow tab (Scotty resumable
+        upload to /upload/v1/flow/upload/video/{project}, cookie session).
+        Returns {"status": int, "data": {...}} or {"status": int, "error": str}."""
+        client_id = client_id or target_client_id_var.get() or self._select_client()
+        if not client_id:
+            return {"status": 503, "error": "NO_EXTENSION_CONNECTED"}
+        req_id = str(uuid.uuid4())
+        future = self._loop.create_future()
+        self._pending[req_id] = future
+        sent = await self.send_message_to(client_id, {
+            "id": req_id,
+            "method": "upload_video",
+            "params": {"projectId": project_id, "b64": b64,
+                       "mimeType": mime_type, "fileName": file_name},
+        })
+        if not sent:
+            self._finish_waiting(req_id)
+            return {"status": 503, "error": "EXTENSION_SEND_FAILED"}
+        try:
+            result = await asyncio.wait_for(future, timeout=timeout)
+            if isinstance(result, dict):
+                result["_client_id"] = client_id
+                return result
+            return {"status": 500, "error": f"UNEXPECTED_UPLOAD_RESULT: {result!r}"[:300]}
+        except asyncio.TimeoutError:
+            return {"status": 504, "error": "TIMEOUT", "_client_id": client_id}
+        finally:
+            self._finish_waiting(req_id)
+
+    async def flow_rpc(self, rpcid: str, args: list, captcha_action: str | None = None,
+                       client_id: str | None = None, timeout: float = 240) -> dict:
+        """Run one Flow web RPC (batchexecute) inside the extension's Flow tab.
+
+        When captcha_action is set, the extension replaces every
+        RECAPTCHA_PLACEHOLDER string in args with a fresh reCAPTCHA token.
+        Returns {"status": int, "data": ...} or {"status": int, "error": str}.
+        """
+        client_id = client_id or target_client_id_var.get() or self._select_client()
+        if not client_id:
+            return {"status": 503, "error": "NO_EXTENSION_CONNECTED"}
+        req_id = str(uuid.uuid4())
+        future = self._loop.create_future()
+        self._pending[req_id] = future
+        sent = await self.send_message_to(client_id, {
+            "id": req_id,
+            "method": "flow_rpc",
+            "params": {"rpcid": rpcid, "args": args, "captchaAction": captcha_action},
+        })
+        if not sent:
+            self._finish_waiting(req_id)
+            return {"status": 503, "error": "EXTENSION_SEND_FAILED"}
+        try:
+            result = await asyncio.wait_for(future, timeout=timeout)
+            if isinstance(result, dict):
+                result["_client_id"] = client_id
+                return result
+            return {"status": 500, "error": f"UNEXPECTED_RPC_RESULT: {result!r}"[:300]}
+        except asyncio.TimeoutError:
+            return {"status": 504, "error": "TIMEOUT", "_client_id": client_id}
+        finally:
+            self._finish_waiting(req_id)
 
     def _get_global_lock(self):
         """Build or retrieve global concurrency lock for IP-wide spacing."""
@@ -567,36 +508,20 @@ class ExtensionBridge:
         if not client_id:
             return {"error": "No extensions connected"}
 
-        log.info("Routing request to client: %s (total connected: %d)", client_id, len(self._clients))
-
         result = await self._run_api_request(client_id, url_path, body, captcha_action, method, timeout, meta)
-
-        # Self-heal on a stale token: a 401 means Google invalidated this client's
-        # token via inactivity. Force-refresh the tab and retry once on the same
-        # client; if it still 401s, fail over to a different client.
+        if self._is_recaptcha_failure(result):
+            return {"status": 403, "error": "FLOW_CHALLENGE_REQUIRED"}
         if self._is_unauthenticated(result):
-            log.warning("Client %s returned 401 UNAUTHENTICATED — force-refreshing and retrying", client_id)
-            await self._force_refresh_client(client_id)
-            result = await self._run_api_request(client_id, url_path, body, captcha_action, method, timeout, meta)
-
-            if self._is_unauthenticated(result):
-                fallback = self._select_client_excluding(client_id)
-                if fallback:
-                    log.warning("Client %s still 401 after refresh — failing over to %s", client_id, fallback)
-                    result = await self._run_api_request(fallback, url_path, body, captcha_action, method, timeout, meta)
-
-        # Self-heal on reCAPTCHA / UNUSUAL_ACTIVITY: force-reload the Flow tab so that
-        # the enterprise reCAPTCHA session re-initialises and issues a fresh valid token.
-        elif self._is_recaptcha_failure(result):
-            log.warning(
-                "Client %s returned reCAPTCHA / UNUSUAL_ACTIVITY — "
-                "force-reloading Flow tab and retrying once",
-                client_id,
-            )
-            await self._force_refresh_client(client_id)
-            result = await self._run_api_request(
-                client_id, url_path, body, captcha_action, method, timeout, meta
-            )
+            # Only a read may be retried, always on the same connected account.
+            # A generation/upload can already have reached Flow.
+            if method.upper() == "GET" and await self._force_refresh_client(client_id):
+                result = await self._run_api_request(
+                    client_id, url_path, body, captcha_action, method, timeout, meta
+                )
+                if self._is_recaptcha_failure(result):
+                    return {"status": 403, "error": "FLOW_CHALLENGE_REQUIRED"}
+            else:
+                return {"status": 503, "auth_error": True, "error": "GOOGLE_SIGN_IN_REQUIRED"}
         return result
 
     @staticmethod
@@ -604,7 +529,7 @@ class ExtensionBridge:
         """True if an extension response indicates a 401/expired-token error."""
         if not isinstance(result, dict):
             return False
-        if result.get("status") == 401:
+        if result.get("status") == 401 or result.get("error") == "NO_FLOW_KEY" or result.get("auth_error") is True:
             return True
         data = result.get("data")
         if isinstance(data, dict):
@@ -636,15 +561,6 @@ class ExtensionBridge:
             if "UNUSUAL_ACTIVITY" in text or "recaptcha" in text.lower():
                 return True
         return False
-
-    def _select_client_excluding(self, exclude_id) -> str | None:
-        """Pick another connected client with a token, skipping exclude_id."""
-        candidates = sorted([c for c in self._clients if c != exclude_id and self._tokens.get(c)])
-        if not candidates:
-            return None
-        selected = candidates[self._rr_index % len(candidates)]
-        self._rr_index = (self._rr_index + 1) % 1000000
-        return selected
 
     async def _run_api_request(self, client_id, url_path, body, captcha_action, method, timeout, meta):
         """Execute a single request attempt against one client, applying the
@@ -687,22 +603,9 @@ class ExtensionBridge:
             **(meta or {}),
         })
 
-        if url_path.startswith("http://") or url_path.startswith("https://"):
-            url = url_path
-            is_flowmusic = "flowmusic.app" in url
-            origin = "https://www.flowmusic.app" if is_flowmusic else CLIENT_CTX["origin"]
-            referer = "https://www.flowmusic.app/session" if is_flowmusic else CLIENT_CTX["origin"] + "/"
-            content_type = "application/json" if is_flowmusic else "text/plain;charset=UTF-8"
-            site = "same-origin" if is_flowmusic else "cross-site"
-        else:
-            url = f"{API_BASE}{url_path}?key={API_KEY}"
-            origin = CLIENT_CTX["origin"]
-            referer = CLIENT_CTX["origin"] + "/"
-            content_type = "text/plain;charset=UTF-8"
-            site = "cross-site"
-
-        ua = random.choice(USER_AGENTS)
-        platform = '"macOS"' if "Macintosh" in ua else '"Windows"'
+        url = url_path if url_path.startswith("https://") else f"{API_BASE}{url_path}"
+        is_flowmusic = url.startswith(("https://www.flowmusic.app/", "https://flowmusic.app/"))
+        content_type = "application/json" if is_flowmusic else "text/plain;charset=UTF-8"
 
         # Ensure userPaygateTier matches the assigned client's account tier (Pro vs Freemium)
         if isinstance(body, dict):
@@ -724,32 +627,21 @@ class ExtensionBridge:
             "params": {
                 "url": url,
                 "method": method,
-                "headers": {
-                    "accept": "*/*",
-                    "content-type": content_type,
-                    "origin": origin,
-                    "referer": referer,
-                    "sec-ch-ua-mobile": "?0",
-                    "sec-ch-ua-platform": platform,
-                    "sec-fetch-dest": "empty",
-                    "sec-fetch-mode": "cors",
-                    "sec-fetch-site": site,
-                    "user-agent": ua,
-                },
+                "headers": {"accept": "*/*", "content-type": content_type},
                 "body": body,
-                "captchaAction": captcha_action if not ("flowmusic.app" in url) else None,
+                "captchaAction": None if is_flowmusic else captcha_action,
             },
         }
 
         self._states[client_id] = "running"
-        await self.send_message_to(client_id, msg)
-
         try:
+            if not await self.send_message_to(client_id, msg):
+                self._req_meta.pop(req_id, None)
+                return {"status": 503, "error": "EXTENSION_SEND_FAILED"}
             result = await asyncio.wait_for(future, timeout=timeout or API_REQUEST_TIMEOUT)
             if isinstance(result, dict):
                 result["_client_id"] = client_id
-                # Cache the account tier from any response that carries it (e.g.
-                # a credits check) so _select_client can drain free before pro.
+                # Remember the tier reported by this specific client.
                 rdata = result.get("data")
                 if isinstance(rdata, dict) and rdata.get("sku"):
                     self._tiers[client_id] = rdata["sku"]
@@ -762,66 +654,19 @@ class ExtensionBridge:
         except asyncio.TimeoutError:
             return {"error": "TIMEOUT", "_client_id": client_id}
         finally:
-            self._pending.pop(req_id, None)
+            self._finish_waiting(req_id)
             if client_id in self._states:
                 self._states[client_id] = "idle"
 
-    def _start_http_server(self):
-        """Start HTTP server for extension callbacks on 0.0.0.0."""
-        bridge = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                if self.path == "/api/ext/callback":
-                    length = int(self.headers.get("Content-Length", 0))
-                    body = json.loads(self.rfile.read(length)) if length else {}
-                    bridge.handle_http_callback(body)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.end_headers()
-                    self.wfile.write(b'{"ok":true}')
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_GET(self):
-                if self.path == "/health":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    # Calculate active clients status
-                    active_clients = list(bridge._clients.keys())
-                    self.wfile.write(json.dumps({
-                        "status": "healthy" if len(active_clients) > 0 else "offline",
-                        "extension_connected": len(active_clients) > 0,
-                        "clients": [{"id": cid, "state": bridge._states.get(cid), "has_token": bridge._tokens.get(cid) is not None} for cid in active_clients]
-                    }).encode())
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_OPTIONS(self):
-                self.send_response(200)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                self.end_headers()
-
-            def log_message(self, *args):
-                pass
-
-        # Bind to 0.0.0.0 to enable callback routing from different devices
-        server = HTTPServer(("0.0.0.0", HTTP_PORT), Handler)
-        self._http_server = server
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-
     async def close(self):
-        if self._http_server is not None:
-            self._http_server.shutdown()
-            self._http_server.server_close()
-            self._http_server = None
-        if self._ws_server is not None:
-            self._ws_server.close()
-            await self._ws_server.wait_closed()
+        tasks = list(self._auth_recovery_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._auth_recovery_tasks.clear()
+        for pending in self._pending.values():
+            pending.cancel()
+        self._pending.clear()
+        self._request_clients.clear()
+        self._req_meta.clear()

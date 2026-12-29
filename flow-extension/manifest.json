@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Flow Agent",
-  "version": "1.2.4",
-  "description": "Google Flow image and video generation with health, credits, models, history, CLI and MCP support",
+  "name": "Flow Agent for Flow Takes",
+  "version": "1.5.0",
+  "description": "Connect Flow Takes on this computer to your signed-in Flow and Flow Music tabs.",
   "icons": {
     "16": "icon16.png",
     "48": "icon48.png",
@@ -11,63 +11,16 @@
   "permissions": [
     "storage",
     "alarms",
-    "tabs",
-    "webRequest",
     "scripting",
-    "declarativeNetRequest",
     "sidePanel"
   ],
   "host_permissions": [
-    "https://labs.google/*",
-    "https://aisandbox-pa.googleapis.com/*",
-    "https://aisandbox-pa.sandbox.googleapis.com/*",
-    "https://storage.googleapis.com/*",
-    "https://flow-content.google/*",
+    "https://flow.google.com/*",
     "https://www.flowmusic.app/*",
-    "https://flowmusic.app/*",
-    "http://127.0.0.1:8001/*",
-    "http://localhost:8001/*",
-    "https://flow.kodelyx.in/*"
+    "https://flowmusic.app/*"
   ],
   "background": {
     "service_worker": "background.js"
-  },
-  "content_scripts": [
-    {
-      "matches": [
-        "https://labs.google/fx/tools/flow*",
-        "https://labs.google/fx/*/tools/flow*",
-        "https://labs.google/fx/tools/music-fx*",
-        "https://labs.google/fx/*/tools/music-fx*",
-        "https://www.flowmusic.app/*",
-        "https://flowmusic.app/*"
-      ],
-      "js": [
-        "content.js"
-      ],
-      "run_at": "document_start"
-    }
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "injected.js"
-      ],
-      "matches": [
-        "https://labs.google/*",
-        "https://www.flowmusic.app/*",
-        "https://flowmusic.app/*"
-      ]
-    }
-  ],
-  "declarative_net_request": {
-    "rule_resources": [
-      {
-        "id": "referer_rules",
-        "enabled": true,
-        "path": "rules.json"
-      }
-    ]
   },
   "side_panel": {
     "default_path": "popup.html"

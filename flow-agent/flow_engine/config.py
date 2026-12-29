@@ -1,6 +1,6 @@
 """Flow Agent — Configuration.
 
-All constants hardcoded. No external config files needed.
+Use the project selected when starting Flow Agent.
 """
 
 import os
@@ -71,12 +71,13 @@ LEGACY_MEDIA_STORE_FILE = os.path.join(OUTPUT_DIR, "media-ids.json")
 
 # ─── Project ─────────────────────────────────────────────────
 
-DEFAULT_PROJECT = os.environ.get("DEFAULT_PROJECT", "0143adf4-5864-4cb4-abb5-fe4254ad0dc7")
+DEFAULT_PROJECT = os.environ.get("DEFAULT_PROJECT", "")
 
-# Available image models:
+# Available image models (Flow API imageModelName values):
 # - harbor_seal (Nano Banana 2 Lite)
-# - narwhal (Nano Banana)
-# - gem_pix_2 (Nano Banana Pro)
+# - narwhal (Nano Banana 2)
+# - gem_pix_2 (Nano Banana Pro; replaced by Nano Banana 3, AI Ultra only until 2026-12-22)
+# - beluga (Nano Banana 3) and its thinking-level variants
 IMAGE_MODELS = {
     "harbor_seal": "HARBOR_SEAL",
     "lite": "HARBOR_SEAL",
@@ -84,24 +85,48 @@ IMAGE_MODELS = {
     "nano_banana_2": "NARWHAL",
     "standard": "NARWHAL",
     "gem_pix_2": "GEM_PIX_2",
-    "pro": "GEM_PIX_2",
+    "nano_banana_pro": "GEM_PIX_2",
+    "beluga": "BELUGA",
+    "nano_banana_3": "BELUGA",
+    "nb3": "BELUGA",
+    "pro": "BELUGA",
+    "beluga_low": "BELUGA_THINKING_LOW",
+    "beluga_medium": "BELUGA_THINKING_MED",
+    "beluga_high": "BELUGA_THINKING_HIGH",
 }
 
-DEFAULT_IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "NARWHAL")
+DEFAULT_IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "BELUGA")
 if DEFAULT_IMAGE_MODEL not in IMAGE_MODELS.values():
     # If the env var is one of the keys, resolve it
-    DEFAULT_IMAGE_MODEL = IMAGE_MODELS.get(DEFAULT_IMAGE_MODEL.lower(), "NARWHAL")
+    DEFAULT_IMAGE_MODEL = IMAGE_MODELS.get(DEFAULT_IMAGE_MODEL.lower(), "BELUGA")
+
+
+def resolve_image_model(model: str | None) -> str:
+    """Map a model alias to its Flow imageModelName; reject unknown names.
+
+    Unknown names used to fall back silently to another model, so a typo
+    generated with a different model than requested.
+    """
+    if not model:
+        return DEFAULT_IMAGE_MODEL
+    key = str(model).strip()
+    if key.upper() in IMAGE_MODELS.values():
+        return key.upper()
+    try:
+        return IMAGE_MODELS[key.lower()]
+    except KeyError:
+        choices = ", ".join(sorted(IMAGE_MODELS))
+        raise ValueError(f"Unknown image model '{model}'. Choose one of: {choices}") from None
 
 
 # ─── Hardcoded constants (never change) ──────────────────────
 
-API_KEY = os.environ.get("API_KEY", "AIzaSyBtrm0o5ab1c-Ec8ZuLcGt3oJAA5VWt3pY")
 API_BASE = "https://aisandbox-pa.googleapis.com"
 
 CLIENT_CTX = {
     "tool": "PINHOLE",
     "tier": "PAYGATE_TIER_ONE",
-    "origin": "https://labs.google",
+    "origin": "https://flow.google.com",
     "recaptcha_app_type": "RECAPTCHA_APPLICATION_TYPE_WEB",
 }
 
@@ -129,28 +154,34 @@ ENDPOINTS = {
     "get_credits": "/v1/credits",
 }
 
-MODELS = {
-    "t2v": {
-        4: "abra_t2v_4s",
-        6: "abra_t2v_6s",
-        8: "abra_t2v_8s",
-        10: "abra_t2v_10s",
-    },
-    "edit": "abra_edit",
-}
-
-DURATIONS = [4, 6, 8, 10]
+# Omni 1.2 Flash ("macaron_cookie" in Flow's model catalogue, RPC HTrJv).
+# The Omni 1.1 keys (abra_*) now answer 404 "Requested entity was not found".
+VIDEO_MODEL_FAMILY = os.environ.get("VIDEO_MODEL_FAMILY", "macaron_cookie")
+DURATIONS = list(range(3, 16))           # t2v / i2v / r2v: 3-15 s
+FRAME_DURATIONS = list(range(3, 11))     # first+last frame and extend: 3-10 s
 DEFAULT_DURATION = 10
+
+
+def video_model_key(kind: str, duration: int) -> str:
+    """Flow videoModelKey for an Omni 1.2 Flash job.
+
+    kind: t2v | i2v | i2v_fl | r2v | extend | edit
+    """
+    if kind == "edit":
+        return f"{VIDEO_MODEL_FAMILY}_edit"
+    allowed = FRAME_DURATIONS if kind in ("i2v_fl", "extend") else DURATIONS
+    if duration not in allowed:
+        raise ValueError(f"{kind} videos support {allowed[0]}-{allowed[-1]} s, not {duration} s")
+    return f"{VIDEO_MODEL_FAMILY}_{kind}_{duration}s"
 MAX_COUNT = 4
 
 DEFAULT_MUSIC_DURATION = 30
 MUSIC_DURATIONS = [10, 30, 50, 70]
 
+# Credits per Omni 1.2 Flash video, from Flow's model catalogue (2026-12-09).
 CREDITS_PER_VIDEO = {
-    4: 7,
-    6: 10,
-    8: 12,
-    10: 15,
+    3: 9, 4: 12, 5: 15, 6: 18, 7: 21, 8: 24, 9: 27, 10: 30,
+    11: 36, 12: 42, 13: 48, 14: 54, 15: 60,
 }
 
 # ─── Runtime constants ───────────────────────────────────────

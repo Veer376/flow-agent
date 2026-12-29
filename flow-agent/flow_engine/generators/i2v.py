@@ -3,12 +3,16 @@
 import base64
 import logging
 import os
-from ..config import CLIENT_CTX, ENDPOINTS
+import uuid
+from ..config import CLIENT_CTX, ENDPOINTS, video_model_key
 from .common import build_client_context, build_generation_context, resolve_seed
 from flow_server.media_history import get_revalidated_upload_id, record_uploaded_media
 from flow_server.media_types import sniff_media_type
 
 log = logging.getLogger("flow_engine.generators.i2v")
+
+# Flow web RPC for image uploads (flow.google.com batchexecute).
+UPLOAD_IMAGE_RPC = "maseQ"
 
 
 async def upload_image(
@@ -44,25 +48,33 @@ async def upload_image(
     with open(image_path, "rb") as f:
         img_data = base64.b64encode(f.read()).decode()
 
-    body = {
-        "clientContext": {"tool": CLIENT_CTX["tool"], "projectId": project_id},
-        "imageBytes": img_data,
-    }
+    # Flow's web upload RPC (the REST /v1/flow/uploadImage now rejects
+    # requests with INVALID_ARGUMENT). Observed args, 2026-12-09:
+    # [[null, 22, null, null, null, projectId], base64, mime, 1,
+    #  null, null, null, null, fileName, null, uuid, uuid]
+    args = [
+        [None, 22, None, None, None, project_id],
+        img_data,
+        mime_type,
+        1,
+        None, None, None, None,
+        os.path.basename(image_path),
+        None,
+        str(uuid.uuid4()).upper(),
+        str(uuid.uuid4()).upper(),
+    ]
 
     log.info("Uploading image: %s", os.path.basename(image_path))
-    result = await bridge.api_request(ENDPOINTS["upload_image"], body)
+    result = await bridge.flow_rpc(UPLOAD_IMAGE_RPC, args)
 
-    status = result.get("status", 0)
-    data = result.get("data", {})
-    if status != 200:
-        err = data.get("error", {}).get("message", "Unknown") if isinstance(data, dict) else str(data)
-        err_msg = f"Image upload failed: {err}"
+    data = result.get("data")
+    media_id = None
+    if isinstance(data, list) and data and isinstance(data[0], list) and data[0]:
+        media_id = data[0][0] if isinstance(data[0][0], str) else None
+    if result.get("error") or not media_id:
+        err_msg = f"Image upload failed: {result.get('error') or 'no media id in response'}"
         log.error("%s", err_msg)
         raise ValueError(err_msg)
-
-    media_id = data.get("mediaId") or data.get("name")
-    if not media_id and isinstance(data.get("media"), dict):
-        media_id = data["media"].get("name")
     log.info("Image uploaded! media_id=%s", media_id)
 
     if media_id:
@@ -80,7 +92,7 @@ async def generate_video_i2v(bridge, prompt: str, aspect: str, project_id: str,
                               image_media_id: str, duration: int = 8, count: int = 1,
                               seed: int = None, video_model: str = None) -> list[str] | None:
     """Generate video from a start image. Returns list of media_ids."""
-    model_key = video_model or f"abra_t2v_{duration}s"
+    model_key = video_model or video_model_key("i2v", duration)
 
     requests = []
     for i in range(count):
@@ -138,7 +150,7 @@ async def generate_video_fl(bridge, prompt: str, aspect: str, project_id: str,
 
     Video transitions smoothly from start_image to end_image.
     """
-    model_key = video_model or f"abra_t2v_{duration}s"
+    model_key = video_model or video_model_key("i2v_fl", duration)
 
     requests = []
     for i in range(count):
@@ -194,7 +206,7 @@ async def generate_video_r2v(bridge, prompt: str, aspect: str, project_id: str,
                               duration: int = 8, count: int = 1,
                               seed: int = None, video_model: str = None) -> list[str] | None:
     """Generate video from reference images (character/style consistency)."""
-    model_key = video_model or f"abra_t2v_{duration}s"
+    model_key = video_model or video_model_key("r2v", duration)
 
     ref_images = [
         {"mediaId": mid, "imageUsageType": "IMAGE_USAGE_TYPE_ASSET"}

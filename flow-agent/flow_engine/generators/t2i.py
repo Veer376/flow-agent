@@ -8,7 +8,7 @@ import os
 import re
 import time
 
-from ..config import DEFAULT_IMAGE_MODEL, IMAGE_MODELS
+from ..config import resolve_image_model
 from .common import build_client_context, build_generation_context
 from flow_server.media_types import sniff_media_type
 
@@ -81,7 +81,7 @@ async def generate_image(bridge, prompt: str, aspect: str, project_id: str,
     ts = int(time.time() * 1000)
 
     aspect_ratio = IMAGE_ASPECTS.get(aspect, aspect)
-    target_model = IMAGE_MODELS.get((model or "").lower(), DEFAULT_IMAGE_MODEL)
+    target_model = resolve_image_model(model)
 
     # Build N items in requests array (1 API call = N images)
     requests = []
@@ -131,7 +131,7 @@ async def generate_image(bridge, prompt: str, aspect: str, project_id: str,
         if result.get("error") == "TIMEOUT":
             err_msg = (
                 "timed out waiting for Google Flow to respond. The image may still "
-                "have been generated — check labs.google/fx/tools/flow. Try again or "
+                "have been generated — check flow.google.com. Try again or "
                 "raise API_REQUEST_TIMEOUT if this recurs."
             )
             log.error("Timeout: %s", err_msg)

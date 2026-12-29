@@ -81,8 +81,8 @@ def get_mcp_tools_list():
                     },
                     "model": {
                         "type": "string",
-                        "description": "Image model to use (harbor_seal/lite, narwhal/standard, gem_pix_2/pro)",
-                        "default": "gem_pix_2"
+                        "description": "Image model to use (beluga/nano_banana_3/pro = Nano Banana 3, beluga_low|medium|high, narwhal/standard, harbor_seal/lite, gem_pix_2)",
+                        "default": "beluga"
                     }
                 },
                 "required": ["prompt"]

@@ -53,17 +53,24 @@ def map_size_to_aspect(size_str: Optional[str]) -> str:
     return "square"
 
 
-MCP_SERVER_VERSION = "2.0.4"
+MCP_SERVER_VERSION = "2.0.6"
 
-DEFAULT_IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "gem_pix_2").lower()
+DEFAULT_IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "beluga").lower()
 _MODEL_ALIASES = {
     "lite": "harbor_seal",
     "harbor_seal": "harbor_seal",
     "standard": "narwhal",
     "narwhal": "narwhal",
-    "pro": "gem_pix_2",
-    "nano_banana_2": "gem_pix_2",
+    "nano_banana_2": "narwhal",
     "gem_pix_2": "gem_pix_2",
+    "nano_banana_pro": "gem_pix_2",
+    "pro": "beluga",
+    "beluga": "beluga",
+    "nano_banana_3": "beluga",
+    "nb3": "beluga",
+    "beluga_low": "beluga_low",
+    "beluga_medium": "beluga_medium",
+    "beluga_high": "beluga_high",
 }
 
 

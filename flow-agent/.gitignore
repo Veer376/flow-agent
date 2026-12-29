@@ -8,3 +8,5 @@ build/
 dist/
 input/
 output/
+.env
+config.env

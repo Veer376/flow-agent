@@ -8,15 +8,6 @@ Usage:
     from flow_engine import media_store
 """
 
-# Auto-install dependencies
-import os
-import sys
-for _pkg in ["websockets"]:
-    try:
-        __import__(_pkg)
-    except ImportError:
-        os.system(f"{sys.executable} -m pip install {_pkg} -q")
-
 import logging
 logging.basicConfig(
     level=logging.INFO,
@@ -35,7 +26,6 @@ from .config import (
     DEFAULT_PROJECT,
     ENDPOINTS,
     CLIENT_CTX,
-    API_KEY,
     API_BASE,
     DEFAULT_MUSIC_DURATION,
     MUSIC_DURATIONS,
@@ -74,7 +64,6 @@ __all__ = [
     "DEFAULT_PROJECT",
     "ENDPOINTS",
     "CLIENT_CTX",
-    "API_KEY",
     "API_BASE",
     "DEFAULT_MUSIC_DURATION",
     "MUSIC_DURATIONS",

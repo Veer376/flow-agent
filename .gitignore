@@ -40,3 +40,6 @@ _metadata/
 # OS
 .DS_Store
 Thumbs.db
+
+# Private per-installation extension pairing
+/flow-extension/pairing.json

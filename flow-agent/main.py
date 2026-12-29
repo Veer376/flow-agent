@@ -22,6 +22,8 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from flow_server.local_client import open_url
+
 SHUTDOWN_TIMEOUT = int(os.environ.get("SHUTDOWN_TIMEOUT", "5"))
 EXIT_BACKEND_UNAVAILABLE = 3
 EXIT_NOT_READY = 4
@@ -72,7 +74,7 @@ def _request_json(path, *, method="GET", payload=None, headers=None, timeout=30)
         f"{_api_base()}{path}", data=data, headers=request_headers, method=method
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_url(request, timeout=timeout) as response:
             return json.load(response), getattr(response, "status", 200)
     except urllib.error.HTTPError as error:
         detail = _error_detail(error.read().decode("utf-8", errors="replace"))
@@ -256,7 +258,7 @@ def _download_media(url, output_path, *, preserve_explicit=True):
     declared_mime = ""
     try:
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        with urllib.request.urlopen(url, timeout=120) as response, open(
+        with open_url(url, timeout=120) as response, open(
             temporary_path, "wb"
         ) as output_file:
             headers = getattr(response, "headers", None)
@@ -430,12 +432,12 @@ def _forward(module_main, argv):
 def run_backend(argv):
     parser = argparse.ArgumentParser(
         prog="flow",
-        description="Start the Flow backend, MCP-over-SSE, and extension bridge.",
+        description="Start the Flow backend and paired extension bridge.",
     )
     parser.add_argument(
         "--host",
         default=os.environ.get("OPENAI_API_HOST", "127.0.0.1"),
-        help="Bind address (use 0.0.0.0 to expose on the network).",
+        choices=["127.0.0.1", "localhost"], help="Local bind address.",
     )
     parser.add_argument(
         "--port",
@@ -446,6 +448,9 @@ def run_backend(argv):
     parser.add_argument("--reload", action="store_true", help="Auto-reload on code changes.")
     args = parser.parse_args(argv)
 
+    if args.host not in ("127.0.0.1", "localhost"):
+        parser.error("Only a loopback bind is supported.")
+
     # Invoking `flow` a second time should attach to/reuse the healthy service,
     # not ask uvicorn to bind the same port and start another bridge lifespan.
     existing = _probe_backend()
@@ -453,6 +458,8 @@ def run_backend(argv):
         print(f"Flow backend already running at {_api_base()}; reusing it.")
         return
 
+    if not all(os.environ.get(name) for name in ("FLOW_PAIRING_KEY", "SERVER_API_KEY", "DEFAULT_PROJECT")):
+        parser.error("Start the paired backend through Flow Takes serve --project-id PROJECT_UUID.")
     import uvicorn
 
     print(f"Flow starting on http://{args.host}:{args.port}")
@@ -463,6 +470,8 @@ def run_backend(argv):
         port=args.port,
         reload=args.reload,
         access_log=False,
+        ws_max_size=64 * 1024 * 1024,
+        proxy_headers=False,
         timeout_graceful_shutdown=SHUTDOWN_TIMEOUT,
     )
 

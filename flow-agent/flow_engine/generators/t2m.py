@@ -1,6 +1,6 @@
 """Flow Engine — Text to Music (T2M) generator for Google Labs / MusicFX.
 
-Handles prompt formatting, audio duration, looping, multi-endpoint fallback,
+Handles prompt formatting, audio duration, looping, explicit model selection,
 and media downloading/decoding.
 """
 
@@ -176,7 +176,7 @@ async def _generate_flowmusic(
         "mode": "standard",
     }
 
-    log.info('Submitting prompt to Flow Music (flowmusic.app): "%s"', prompt[:60])
+    log.info("Submitting a Flow Music request")
     resp = await bridge.api_request(conv_url, payload, method="POST")
     status = resp.get("status", 0)
     data = resp.get("data", {})
@@ -280,16 +280,14 @@ async def generate_music(
     Returns:
         List of dicts with keys (media_id, audio_url, audio_base64, revised_prompt) or None on failure
     """
-    # Primary engine: Flow Music (flowmusic.app)
+    # Never resubmit an ambiguous or refused request to another model or service.
     if model not in ("MUSIC_FX", "MUSICLM_V2", "DEFAULT"):
-        try:
-            flowmusic_results = await _generate_flowmusic(bridge, prompt, model=model)
-            if flowmusic_results:
-                return flowmusic_results
-        except Exception as exc:
-            log.warning("Flow Music generation failed, falling back to Google Labs MusicFX: %s", exc)
+        result = await _generate_flowmusic(bridge, prompt, model=model or "producer:standard")
+        if not result:
+            raise ValueError("No tracks received. Check Flow Music before submitting another request.")
+        return result
 
-    # 2. Fallback: Google Labs AISandbox endpoints
+    # Only an explicit request for the legacy engine takes this route.
     proj_id = project_id or DEFAULT_PROJECT
     count = max(1, min(4, count))
     seed_val = resolve_seed(seed)
@@ -305,57 +303,14 @@ async def generate_music(
         "model": "DEFAULT",
         "seed": seed_val,
     }
-    alt_body = {
-        "clientContext": build_music_client_context(proj_id, tool=model or "MUSIC_FX"),
-        "generationCount": count,
-        "inputContext": {
-            "textInput": prompt,
-        },
-        "soundLengthSeconds": int(duration),
-        "loop": bool(loop),
-        "seed": seed_val,
-    }
-
-    log.info('Generating music via fallback: "%s" (%ds, loop=%s, count=%d)', prompt[:50], duration, loop, count)
-
-    candidate_configs = [
-        (ENDPOINTS.get("generate_music", "/v1:runMusicFx"), primary_body),
-        (ENDPOINTS.get("generate_music", "/v1:runMusicFx"), alt_body),
-        (ENDPOINTS.get("generate_music_demo", "/v1:runSoundDemo"), primary_body),
-        (ENDPOINTS.get("generate_music_sound", "/v1/sound:generate"), alt_body),
-        (ENDPOINTS.get("generate_music_batch", "/v1/music:batchGenerateMusic"), alt_body),
-    ]
-
-    attempt_errors = []
-    for endpoint, req_body in candidate_configs:
-        try:
-            result = await bridge.api_request(endpoint, req_body, captcha_action="MUSIC_GENERATION")
-            status = result.get("status", 0)
-            data = result.get("data", {})
-            err_msg = ""
-            if isinstance(data, dict):
-                err_msg = data.get("error", {}).get("message") or data.get("message") or str(data)
-            elif isinstance(data, str):
-                err_msg = data
-            err_msg = err_msg or result.get("error", f"HTTP {status}")
-
-            log.info("Music endpoint %s response: status=%s, error=%s", endpoint, status, err_msg[:200])
-
-            if status == 200:
-                parsed = _parse_music_results(data if isinstance(data, dict) else {}, prompt)
-                if parsed:
-                    log.info("Music generated successfully! (%d tracks)", len(parsed))
-                    return parsed
-                else:
-                    log.warning("Music endpoint returned 200 but parse found no audio tracks: %s", str(data)[:200])
-                    attempt_errors.append(f"{endpoint}: 200 OK but no audio in payload")
-            else:
-                attempt_errors.append(f"{endpoint} -> HTTP {status}: {err_msg}")
-        except Exception as exc:
-            log.warning("Request to %s encountered exception: %s", endpoint, exc)
-            attempt_errors.append(f"{endpoint} -> Exception: {exc}")
-
-    raise ValueError(f"Google Labs Music API error: {'; '.join(attempt_errors)}")
+    result = await bridge.api_request(ENDPOINTS["generate_music"], primary_body, captcha_action="MUSIC_GENERATION")
+    status = result.get("status", 0)
+    if status != 200:
+        raise ValueError(f"MusicFX returned HTTP {status}. Check the project before retrying.")
+    parsed = _parse_music_results(result.get("data") or {}, prompt)
+    if not parsed:
+        raise ValueError("MusicFX returned no tracks. Check its history before retrying.")
+    return parsed
 
 
 async def download_music(

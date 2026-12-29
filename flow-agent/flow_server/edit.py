@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from flow_engine import ExtensionBridge, poll_status, download_video, ASPECTS, DEFAULT_PROJECT
 from flow_engine.generators.common import build_client_context, build_generation_context
-from flow_engine.config import ENDPOINTS, FPS, SEGMENT_DURATION
+from flow_engine.config import ENDPOINTS, FPS, SEGMENT_DURATION, video_model_key
 from flow_engine.config import OUTPUT_DIR
 from flow_server.history import MediaNotFoundError
 from flow_server.media_history import record_local_media, resolve_media_reference
@@ -72,7 +72,7 @@ async def edit_segment(bridge, prompt, aspect, project_id, media_id,
         "requests": [{
             "aspectRatio": aspect,
             "textInput": {"structuredPrompt": {"parts": [{"text": prompt}]}},
-            "videoModelKey": "abra_edit",
+            "videoModelKey": video_model_key("edit", 0),
             "seed": random.randint(1, 9999),
             "metadata": {},
             "videoInput": {

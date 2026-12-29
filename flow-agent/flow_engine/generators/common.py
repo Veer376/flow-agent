@@ -76,6 +76,11 @@ async def poll_status(bridge, media_id: str, project_id: str) -> bool:
                 return True
             elif "FAILED" in status or "BLOCKED" in status:
                 log.error("Failed: %s", status)
+                try:
+                    import json as _json
+                    log.error("Failure details: %s", _json.dumps(media[0], default=str)[:2000])
+                except Exception:
+                    pass
                 return False
 
         elapsed = int(time.time() - start)
@@ -88,7 +93,12 @@ async def poll_status(bridge, media_id: str, project_id: str) -> bool:
 
 async def download_video(bridge, media_id: str, output_path: str) -> bool:
     """Download video from Google's signed URL, with legacy API fallback."""
-    signed_url = await bridge.request_media_url(media_id)
+    signed_url = None
+    for attempt in range(3):
+        signed_url = await bridge.request_media_url(media_id, kind="video")
+        if signed_url:
+            break
+        await asyncio.sleep(5)  # the video URL can lag the job's "ready" status
     if signed_url:
         try:
             request = urllib.request.Request(signed_url, headers={"User-Agent": "Mozilla/5.0"})

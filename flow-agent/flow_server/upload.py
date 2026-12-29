@@ -46,7 +46,7 @@ def main():
     parser.add_argument("--batch", "-b", action="store_true",
                         help="Batch upload all .mp4 in directory")
     parser.add_argument("--project-id", "-p",
-                        default="ff92d5cc-8a03-41d2-b59e-e0774d17bcf6")
+                        default=os.environ.get("DEFAULT_PROJECT"), required=not os.environ.get("DEFAULT_PROJECT"))
     args = parser.parse_args()
     asyncio.run(run(args))
 

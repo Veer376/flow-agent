@@ -5,15 +5,17 @@ Upload, generation history management, and serving of generated assets.
 """
 
 import os
+import stat
 import uuid
 import time
 import base64
 import logging
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Header
 from fastapi.responses import FileResponse
 
 from flow_engine import DEFAULT_PROJECT
+from flow_engine.config import ENDPOINTS
 
 from flow_server.config import OUTPUT_DIR, public_url
 from flow_server.history import (
@@ -31,20 +33,31 @@ from flow_server.state import verify_api_key, get_active_bridge, publish, append
 # Setup logging (format configured centrally in flow_engine/__init__.py, imported above)
 log = logging.getLogger("flow_engine.openai_api")
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(verify_api_key)])
 
 
-@router.get("/v1/media/{media_id}/url", dependencies=[Depends(verify_api_key)])
-async def resolve_media_url(media_id: str):
+@router.get("/v1/media/{media_id}/url")
+async def resolve_media_url(media_id: str, x_client_id: str | None = Header(None, alias="X-Client-Id")):
     """Resolve a ready Flow media ID to a fresh signed CDN URL."""
     active_bridge = await get_active_bridge()
-    url = await active_bridge.request_media_url(media_id)
+    url = await active_bridge.request_media_url(media_id, client_id=x_client_id if isinstance(x_client_id, str) else None)
     if not url:
         raise HTTPException(status_code=404, detail=f"No signed URL available for media {media_id}")
     return {"media_id": media_id, "url": url}
 
 
-@router.post("/v1/upload", dependencies=[Depends(verify_api_key)])
+@router.get("/v1/media/{media_id}/status")
+async def resolve_media_status(media_id: str):
+    """Return Flow's raw status metadata for a media ID in the active project."""
+    active_bridge = await get_active_bridge()
+    project_id = os.environ.get("DEFAULT_PROJECT", DEFAULT_PROJECT)
+    body = {"media": [{"name": media_id, "projectId": project_id}]}
+    return await active_bridge.api_request(
+        ENDPOINTS["poll_status"], body, captcha_action=""
+    )
+
+
+@router.post("/v1/upload")
 async def upload_file_endpoint(req: UploadRequest):
     """Upload a file (image or video) to Google Flow and return its media ID and local URL."""
     active_bridge = await get_active_bridge()
@@ -90,7 +103,17 @@ async def upload_file_endpoint(req: UploadRequest):
                 raise HTTPException(status_code=500, detail="Failed to upload video reference to Google Flow.")
         else:
             from flow_engine.generators.i2v import upload_image
-            media_id = await upload_image(active_bridge, temp_path, project_id)
+            # This endpoint is explicitly an upload request backed by local
+            # bytes. Do not let the lower-level upload cache turn it into a
+            # remote revalidation dependency: transient 401/503 responses from
+            # `get_media` can otherwise block a perfectly healthy fresh upload.
+            # A duplicate reference upload is not a paid creative generation.
+            media_id = await upload_image(
+                active_bridge,
+                temp_path,
+                project_id,
+                force_upload=True,
+            )
             if not media_id:
                 raise HTTPException(status_code=500, detail="Failed to upload image reference to Google Flow.")
 
@@ -204,17 +227,19 @@ async def delete_history_item(filename: str):
 
 @router.get("/download/{filename}")
 async def download_file(filename: str):
-    """Serve the generated assets."""
-    safe_filename = os.path.basename(filename)
-    file_path = os.path.join(OUTPUT_DIR, safe_filename)
-    if not os.path.exists(file_path):
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                f"Media not found in FLOW_OUTPUT_DIR: {safe_filename}. "
-                "Generate or download it again, then retry."
-            ),
-        )
+    """Return only a regular media file from the managed output folder."""
+    if (not filename or filename.startswith(".") or filename != os.path.basename(filename)
+            or any(c in filename for c in ("/", "\\", ":", "\x00"))):
+        raise HTTPException(status_code=404, detail="Media not found.")
+    file_path = os.path.join(OUTPUT_DIR, filename)
+    try:
+        info = os.lstat(file_path)
+    except OSError:
+        raise HTTPException(status_code=404, detail="Media not found.") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise HTTPException(status_code=404, detail="Media not found.")
 
-    media_type = sniff_media_type(file_path, filename=safe_filename)
-    return FileResponse(path=file_path, media_type=media_type)
+    media_type = sniff_media_type(file_path, filename=filename)
+    if not media_type.startswith(("audio/", "image/", "video/")):
+        raise HTTPException(status_code=404, detail="Media not found.")
+    return FileResponse(path=file_path, media_type=media_type, filename=filename)

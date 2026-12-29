@@ -85,7 +85,70 @@ def _read_header(source: bytes | bytearray | memoryview | str | os.PathLike | Bi
         return b""
 
 
-def _mime_from_signature(header: bytes) -> str | None:
+def _mp4_track_mime(source) -> str | None:
+    """Read MP4 track handlers, skipping media payloads even when moov is last."""
+    def inspect(read, size):
+        # Only descend through this fixed four-level path. Bound both the
+        # number of seeks and the total metadata read on malformed inputs.
+        remaining = 1024
+        handlers = set()
+
+        def walk(start, end, path):
+            nonlocal remaining
+            while start < end:
+                remaining -= 1
+                if remaining < 0 or end - start < 8:
+                    raise ValueError
+                head = read(start, 8)
+                length = int.from_bytes(head[:4], "big")
+                payload = start + 8
+                if length == 1:
+                    if end - payload < 8:
+                        raise ValueError
+                    length = int.from_bytes(read(payload, 8), "big")
+                    payload += 8
+                elif length == 0:
+                    length = end - start
+                stop = start + length
+                if len(head) != 8 or not payload <= stop <= end:
+                    raise ValueError
+                if head[4:] == path[0]:
+                    if len(path) > 1:
+                        walk(payload, stop, path[1:])
+                    else:
+                        # hdlr begins with version/flags and a predefined field.
+                        if stop - payload < 12:
+                            raise ValueError
+                        handlers.add(bytes(read(payload + 8, 4)))
+                start = stop
+
+        walk(0, size, (b"moov", b"trak", b"mdia", b"hdlr"))
+        if b"vide" in handlers:
+            return "video/mp4"
+        return "audio/mp4" if b"soun" in handlers else None
+
+    try:
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            return inspect(lambda start, count: source[start:start + count], len(source))
+        if not hasattr(source, "read"):
+            with open(source, "rb") as stream:
+                return _mp4_track_mime(stream)
+        offset = source.tell()
+        try:
+            def read(start, count):
+                source.seek(offset + start)
+                return source.read(count)
+
+            source.seek(0, os.SEEK_END)
+            return inspect(read, source.tell() - offset)
+        finally:
+            source.seek(offset)
+    except (AttributeError, OSError, ValueError, OverflowError):
+        # Truncated media or a non-seekable stream. Fall back to the brand.
+        return None
+
+
+def _mime_from_signature(header: bytes, source=None) -> str | None:
     if header.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if header.startswith(b"\xff\xd8\xff"):
@@ -115,10 +178,9 @@ def _mime_from_signature(header: bytes) -> str | None:
     # ISO base media files share the ftyp container.  The major/compatible
     # brand tells image formats apart from MP4 and QuickTime video.
     if len(header) >= 12 and header[4:8] == b"ftyp":
-        brands = header[8:64]
+        ftyp_size = int.from_bytes(header[:4], "big")
+        brands = header[8:min(ftyp_size, 64)]
         major_brand = header[8:12]
-        if any(brand in brands for brand in (b"M4A ", b"M4B ", b"m4a ", b"f4a ")):
-            return "audio/mp4"
         if any(brand in brands for brand in (b"avif", b"avis")):
             return "image/avif"
         if any(brand in brands for brand in (b"heic", b"heix", b"hevc", b"hevx")):
@@ -127,6 +189,11 @@ def _mime_from_signature(header: bytes) -> str | None:
             return "image/heif"
         if major_brand == b"qt  ":
             return "video/quicktime"
+        tracks = _mp4_track_mime(header if source is None else source)
+        if tracks:
+            return tracks
+        if any(brand in brands for brand in (b"M4A ", b"M4B ", b"m4a ", b"f4a ")):
+            return "audio/mp4"
         return "video/mp4"
 
     # WebM and Matroska both use EBML; DocType appears near the beginning.
@@ -155,7 +222,7 @@ def sniff_media_type(
     ``declared_mime`` and ``filename`` are only used when no known signature is
     present.  The function always returns a MIME string.
     """
-    signature_mime = _mime_from_signature(_read_header(source))
+    signature_mime = _mime_from_signature(_read_header(source), source)
     if signature_mime:
         return signature_mime
 

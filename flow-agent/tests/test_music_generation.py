@@ -190,13 +190,14 @@ def test_music_generation_request_validation():
 
 
 @pytest.mark.asyncio
-async def test_api_audio_generations_endpoint():
+async def test_api_audio_generations_endpoint(monkeypatch):
     from fastapi.testclient import TestClient
     from flow_server.api import app
-    from flow_server.state import set_bridge
+    from flow_server import state
 
     mock_bridge = MagicMock()
     mock_bridge.health_check = AsyncMock(return_value=True)
+    mock_bridge.connected_client_ids.return_value = ['music-test']
     test_id = str(uuid.uuid4())
     b64_audio = base64.b64encode(b"ID3mockaudiobytes" + b"\x00" * 30).decode("utf-8")
     mock_bridge.api_request = AsyncMock(
@@ -214,9 +215,11 @@ async def test_api_audio_generations_endpoint():
             },
         }
     )
-    set_bridge(mock_bridge)
+    monkeypatch.setattr(state, "bridge", mock_bridge)
+    monkeypatch.setenv("SERVER_API_KEY", "test-local")
 
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8001", client=("127.0.0.1", 50000),
+                        headers={"Authorization": "Bearer test-local"})
     response = client.post(
         "/v1/audio/generations",
         json={"prompt": "Relaxing piano", "duration": 30, "loop": False, "n": 1},
@@ -285,35 +288,12 @@ async def test_flowmusic_pipeline_success():
 
 
 @pytest.mark.asyncio
-async def test_generate_music_fallback_on_flowmusic_error():
-    mock_bridge = MagicMock()
-    test_id = str(uuid.uuid4())
-
-    # Flow music fails, then Google Labs endpoint succeeds
-    async def mock_api_request(url, payload, **kwargs):
-        if "flowmusic.app" in url:
-            return {"status": 500, "error": "SERVICE_UNAVAILABLE"}
-        return {
-            "status": 200,
-            "data": {
-                "sounds": [
-                    {
-                        "name": test_id,
-                        "audio": base64.b64encode(b"ID3mockaudio").decode("utf-8"),
-                        "downloadUrl": f"https://example.com/{test_id}.mp3",
-                    }
-                ]
-            },
-        }
-
-    mock_bridge.api_request = AsyncMock(side_effect=mock_api_request)
-
-    results = await generate_music(
-        mock_bridge,
-        prompt="Calm piano",
-        project_id="test-proj",
-        duration=30,
-    )
-    assert results is not None
-    assert len(results) == 1
-    assert results[0]["media_id"] == test_id
+@pytest.mark.parametrize("model, status", [("producer:pro", 403), ("producer:standard", 500), ("MUSIC_FX", 503)])
+async def test_refused_or_ambiguous_music_job_is_never_resubmitted(model, status):
+    bridge = MagicMock()
+    bridge.api_request = AsyncMock(return_value={"status": status, "data": {"detail": "Unavailable"}})
+    with pytest.raises(ValueError, match=str(status)):
+        await generate_music(bridge, prompt="Calm piano", project_id="test-proj", model=model)
+    bridge.api_request.assert_awaited_once()
+    if model.startswith("producer:"):
+        assert bridge.api_request.call_args.args[1]["model_name"] == model

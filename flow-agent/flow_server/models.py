@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 # OpenAI Request/Response Models
 class ImageGenerationRequest(BaseModel):
     prompt: str = Field(..., description="The prompt to generate images from")
-    model: str = Field("gem_pix_2", description="Image model name (default: gem_pix_2/pro)")
+    model: str = Field("beluga", description="Image model name (default: beluga = Nano Banana 3)")
     n: int = Field(1, ge=1, le=20, description="Number of images to generate (1-20)")
     size: str = Field("1024x1024", description="Image dimensions (e.g. 1024x1024, 1024x1792, etc.)")
     response_format: str = Field("url", description="The format in which the generated images are returned (url or b64_json)")
@@ -17,6 +17,20 @@ class ImageGenerationRequest(BaseModel):
     image_base64: Optional[str] = Field(None, description="Optional base64 reference image for image-to-image")
     ref_media_ids: Optional[List[str]] = Field(None, description="Optional reference image media IDs (up to 10)")
     seed: Optional[int] = Field(None, ge=0, le=4294967295, description="Optional explicit generation seed")
+
+
+class ImageLayersRequest(BaseModel):
+    media_id: Optional[str] = Field(None, description="Flow media ID of the image to split into layers")
+    image_base64: Optional[str] = Field(None, description="Image to upload and split (data URI or raw base64), used when media_id is not given")
+
+
+class ImageSvgRequest(BaseModel):
+    prompt: str = Field(..., description="What to draw; ask for editable text by quoting it")
+    aspect: str = Field("square", description="square, portrait, landscape, 3x4, 4x3, 2x3, 3x2, 4x5, 5x4, ultrawide")
+    base_media_id: Optional[str] = Field(None, description="Flow media ID of an image to convert to layered SVG (image-to-SVG)")
+    image_base64: Optional[str] = Field(None, description="Image to upload and convert, used when base_media_id is not given")
+    ref_media_ids: Optional[List[str]] = Field(None, description="Optional reference image media IDs (base + refs <= 14)")
+    inline: bool = Field(True, description="Embed raster plates as data: URIs for a self-contained SVG")
 
 
 class VideoGenerationRequest(BaseModel):
